@@ -106,7 +106,7 @@ class McpSudo(unittest.TestCase):
         _, socket = self.start(); mcp = self.mcp(socket)
         listed = self.rpc(mcp, 'tools/list', {})
         self.assertEqual({tool['name'] for tool in listed['result']['tools']},
-                         {'request_execution', 'execution_status', 'cancel_execution'})
+                         {'request_execution', 'execution_status', 'cancel_execution', 'destination_info'})
         view = self.request(mcp); approval = self.sign(socket, view, True)
         self.assertEqual(view, self.value(self.tool(mcp, 'execution_status', {'id': view['envelope']['id']}))['pending'])
         unavailable = self.tool(mcp, 'approve', approval)

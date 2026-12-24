@@ -98,6 +98,9 @@ fn main() -> Result<()> {
                 sponsor: e.sponsor,
             }),
         ),
+        "access-status" | "access-apply" if args.len() == 2 => {
+            sudo_relay::access::manage(&e.config, &args[0])
+        }
         "pair" if args.len() == 3 => Broker::pair_key(&e.config, false, "human", &args[2]),
         "revoke" if args.len() == 2 => Broker::revoke_key(&e.config, false, "human"),
         _ => anyhow::bail!("invalid preview arguments"),

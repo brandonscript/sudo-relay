@@ -95,6 +95,11 @@ fn main() -> Result<()> {
             file.sync_all()?;
             println!("Configuration created. Machine: {}", config.machine_id);
         }
+        Some("access") if development && args.len() == 3 => {
+            let config = load(Path::new(&args[1]), true)?;
+            let access = serde_json::from_slice(&fs::read(&args[2])?)?;
+            Broker::access(&config, true, Some(access))?;
+        }
         Some("serve") if args.len() == 2 => {
             transport::serve(load(Path::new(&args[1]), development)?, development)?
         }

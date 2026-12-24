@@ -29,7 +29,9 @@ class Packaging(unittest.TestCase):
 
     def install(self, *args, success=True):
         proc = subprocess.run(["sh", "install.sh", *args], cwd=self.cwd,
-                              env=dict(os.environ, HOME=str(self.base)), capture_output=True)
+                              env=dict(os.environ, HOME=str(self.base),
+                                       CARGO_HOME=os.getenv("CARGO_HOME",str(Path.home()/".cargo")),
+                                       RUSTUP_HOME=os.getenv("RUSTUP_HOME",str(Path.home()/".rustup"))), capture_output=True)
         self.assertEqual(proc.returncode == 0, success, proc.stderr)
 
     def test_reproducible(self):
@@ -38,12 +40,42 @@ class Packaging(unittest.TestCase):
         self.assertIn(digest, (self.archive.parent / "Formula/sudo-relay.rb").read_text())
         self.assertIn(digest, Path(str(self.archive) + ".sha256").read_text())
 
+    def test_foreign_helper(self):
+        self.install()
+        helper = self.exe.with_name("sudo-relay-origin")
+        helper.write_bytes(b"existing")
+        self.install("--with-origin", "--upgrade", success=False)
+        self.install("--uninstall")
+        self.assertEqual(helper.read_bytes(), b"existing")
+
+    @unittest.skipUnless(os.getenv("SR_TEST_ORIGIN"), "set SR_TEST_ORIGIN for the archive build")
+    def test_signed_origin_lifecycle(self):
+        self.install()
+        self.install("--with-origin", "--upgrade")
+        helper = self.exe.with_name("sudo-relay-origin")
+        key = self.base / "testing.key"
+        def public(op):
+            return json.loads(subprocess.check_output([self.exe, "origin", op, "--key", str(key), "--json"]))["public_key"]
+        value = public("generate")
+        self.assertEqual(len(value),64)
+        self.assertEqual(public("public"),value)
+        self.install("--upgrade")
+        self.assertEqual(public("public"),value)
+        original=helper.read_bytes()
+        helper.write_bytes(b"changed")
+        self.install("--uninstall",success=False)
+        self.assertTrue(self.exe.exists())
+        helper.write_bytes(original)
+        self.install("--uninstall")
+        self.assertFalse(helper.exists())
+        self.assertTrue(key.exists())
+
     def test_lifecycle(self):
         self.install()
         self.install()
         self.assertEqual(subprocess.check_output([self.exe, "--version"]),
                          subprocess.check_output([CLI, "--version"]))
-        old = CLI.read_bytes().replace(b"alpha.2", b"alpha.1")
+        old = CLI.read_bytes().replace(b"alpha.3", b"alpha.2")
         self.exe.write_bytes(old + b"\n# sudo-relay install sha256 " + hashlib.sha256(old).hexdigest().encode() + b"\n")
         self.install(success=False)
         self.install("--upgrade")

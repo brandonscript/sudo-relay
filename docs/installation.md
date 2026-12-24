@@ -2,6 +2,10 @@
 
 The CLI runs as your ordinary account. It can check local configuration and prepare commands for an administrator. Installing it doesn’t start a broker or give an agent permission to run anything. For the supported setup you’ll also need a Mac with Touch ID and an Ubuntu 24.04 VM running in Lima. [Without Touch ID, try the inline browser check](test-cases/mcp-inline-button-001.md).
 
+## Try the alpha.3 candidate
+
+The commands below for the published release still install alpha.2. For the candidate, verify the release archive and extract it into a new directory. From that directory run `sh install.sh --with-origin` with stable Rust, Cargo, and a C linker available. The candidate Homebrew formula builds the same helper. See [access and client setup](cli-coverage.md) for the extra steps to require signed requests. Use matching service and reviewer builds before enabling an origin policy.
+
 ## Choose one installation method
 
 - **Homebrew on macOS or Linux.** Run `brew install brandonscript/tap/sudo-relay`. On a Mac, install Xcode Command Line Tools for Python 3.8 or newer. Linux uses Homebrew Python. If Homebrew asks for trust, review [the formula](https://github.com/brandonscript/homebrew-tap/blob/main/Formula/sudo-relay.rb) first.
@@ -33,7 +37,7 @@ Keep browser and computer-use tools away from the approval surface. A cooperativ
 | Goal | Action |
 |---|---|
 | Update the CLI | `sudo-relay upgrade` prints the package manager command. For a script install, run `sh install.sh --upgrade` from a verified replacement. |
-| Stop future approvals | Run `sudo-relay unpair` on the destination and review the printed revocation step. A running command could still finish. |
+| Stop future approvals | For a destination with an access policy, [revoke the grant](cli-coverage.md#change-an-existing-grant). For legacy pairing, run `sudo-relay unpair` on the destination and review the printed revocation step. A running command could still finish. |
 | Remove a Mac connection | Stop that MCP connection, then use `sudo-relay uninstall --target UUID` for the removal command. The Keychain key stays in place. |
 | Remove the broker | Preserve audit records first. Review `sudo-relay uninstall --destination` and the [removal guide](../preview/README.md#revoke-inspect-and-remove). |
 | Remove only the CLI | Use `sudo-relay uninstall --cli` for instructions. This leaves pairings and services intact. |

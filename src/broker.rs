@@ -1,3 +1,4 @@
+use crate::access::Access;
 use crate::approval_key::ApprovalKey;
 use crate::execution::{self, Outcome};
 use crate::protocol::{Envelope, Reply, Request, MAX_EXECUTION_TIMEOUT_SECS};
@@ -175,6 +176,7 @@ enum State {
     Running,
     Complete,
     Cancelled,
+    Denied,
     Expired,
     Uncertain,
 }
@@ -186,6 +188,7 @@ impl State {
             Self::Running => "running",
             Self::Complete => "complete",
             Self::Cancelled => "cancelled",
+            Self::Denied => "denied",
             Self::Expired => "expired",
             Self::Uncertain => "uncertain",
         }
@@ -300,6 +303,8 @@ impl Broker {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, envelope TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, key_id TEXT);
             CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY, time INTEGER NOT NULL, id TEXT NOT NULL, event TEXT NOT NULL, key_id TEXT);
+            CREATE TABLE IF NOT EXISTS access_history(revision INTEGER PRIMARY KEY, policy TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS origin_nonces(nonce TEXT PRIMARY KEY, issued INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS revoked_keys(id TEXT PRIMARY KEY);")?;
         let has_output_policy: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name='share_output')",
@@ -321,12 +326,46 @@ impl Broker {
         Ok(())
     }
 
+    pub fn access(
+        config: &Config,
+        development: bool,
+        candidate: Option<Access>,
+    ) -> Result<Option<Access>> {
+        let mut db = Self::open_database(config, development)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = Access::current(&tx)?;
+        let Some(plan) = candidate else {
+            return Ok(current);
+        };
+        plan.validate(&config.machine_id)?;
+        ensure!(
+            plan.revision == current.as_ref().map_or(1, |a| a.revision + 1),
+            "stale policy revision"
+        );
+        ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM requests WHERE state IN ('consumed','running','uncertain'))",[],|r|r.get::<_,bool>(0))?,"reconcile outstanding commands before changing policy");
+        Self::retire_pending(&tx, "access")?;
+        tx.execute(
+            "INSERT INTO access_history(revision,policy) VALUES(?1,?2)",
+            params![i64::try_from(plan.revision)?, serde_json::to_string(&plan)?],
+        )?;
+        tx.execute(
+            "INSERT INTO audit(time,id,event) VALUES(unixepoch(),?1,'access_changed')",
+            [plan.revision.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(Some(plan))
+    }
+
     pub fn pair_key(config: &Config, development: bool, id: &str, encoded: &str) -> Result<()> {
         use std::io::Write;
         validate_key_id(id)?;
         ApprovalKey::parse(encoded)?;
         let mut db = Self::open_database(config, development)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            Access::current(&tx)?.is_none(),
+            "use access policy to change enrolled keys"
+        );
         let keys = config.state_dir.join("keys");
         if !development {
             protected_path(&keys, 0)?;
@@ -371,6 +410,10 @@ impl Broker {
         validate_key_id(id)?;
         let mut db = Self::open_database(config, development)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            Access::current(&tx)?.is_none(),
+            "use access policy to revoke enrolled keys"
+        );
         tx.execute("INSERT OR IGNORE INTO revoked_keys(id) VALUES(?1)", [id])?;
         Self::retire_pending(&tx, id)?;
         tx.execute(
@@ -414,17 +457,24 @@ impl Broker {
         reject_extended_acl(path)?;
         Ok(())
     }
-    fn transition(
-        &mut self,
-        id: &str,
-        state: State,
-        key: Option<&str>,
-        share_output: Option<bool>,
-    ) -> Result<()> {
-        let tx = self.db.transaction()?;
-        Self::record_transition(&tx, id, state, key, share_output)?;
+    fn close_pending(&mut self, id: &str, state: State) -> Result<bool> {
+        // Key management can retire a request on another connection even while
+        // the broker owns its in-process lock. Check again under the writer lock.
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pending: bool = tx
+            .query_row(
+                "SELECT state='pending' FROM requests WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .context("unknown request")?;
+        if pending {
+            Self::record_transition(&tx, id, state, None, None)?;
+        }
         tx.commit()?;
-        Ok(())
+        Ok(pending)
     }
     fn record_transition(
         db: &Connection,
@@ -452,7 +502,7 @@ impl Broker {
         for (id, json) in pending {
             let env: Envelope = serde_json::from_str(&json)?;
             if time >= env.expires_at {
-                self.transition(&id, State::Expired, None, None)?;
+                self.close_pending(&id, State::Expired)?;
             }
         }
         Ok(())
@@ -496,7 +546,7 @@ impl Broker {
         req: Request,
         uid: u32,
     ) -> Result<(Reply, Option<Job>)> {
-        self.handle_decision(req, uid, now, true)
+        self.handle_decision(req, uid, now, true, None)
     }
     fn handle_with_clock(
         &mut self,
@@ -504,7 +554,16 @@ impl Broker {
         uid: u32,
         clock: impl Fn() -> u64,
     ) -> Result<(Reply, Option<Job>)> {
-        self.handle_decision(req, uid, clock, false)
+        self.handle_decision(req, uid, clock, false, None)
+    }
+    #[cfg(feature = "integrated-sudo-lab")]
+    pub(crate) fn handle_with_deadline(
+        &mut self,
+        req: Request,
+        uid: u32,
+        deadline: Option<u64>,
+    ) -> Result<(Reply, Option<Job>)> {
+        self.handle_decision(req, uid, now, false, deadline)
     }
     fn handle_decision(
         &mut self,
@@ -512,6 +571,7 @@ impl Broker {
         uid: u32,
         clock: impl Fn() -> u64,
         receipt_only: bool,
+        destination_deadline: Option<u64>,
     ) -> Result<(Reply, Option<Job>)> {
         let req = match req {
             Request::ApproveReceipt {
@@ -538,7 +598,41 @@ impl Broker {
             "peer not authorized"
         );
         self.expire(time)?;
+        let (req, proof) = match req {
+            Request::OriginExecution { spec, proof } => {
+                (Request::RequestExecution { spec }, Some(proof))
+            }
+            other => (other, None),
+        };
         match req {
+            Request::OriginExecution { .. } => unreachable!(),
+            Request::DestinationInfo {} => {
+                use sha2::{Digest, Sha256};
+                let access = Access::current(&self.db)?;
+                let mut keys = serde_json::Map::new();
+                if let Some(a) = &access {
+                    for g in &a.approvers {
+                        keys.insert(g.key_id.clone(),serde_json::json!({"origins":g.origins,"active":g.expires>time,"expires":g.expires,"scope":g.scope,"fingerprint":hex::encode(Sha256::digest(hex::decode(&g.public_key[12..])?))}));
+                    }
+                } else {
+                    for id in ["human", "human-owner"] {
+                        let revoked: bool = self.db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM revoked_keys WHERE id=?1)",
+                            [id],
+                            |r| r.get(0),
+                        )?;
+                        if let Ok(ApprovalKey::P256(k)) = self.key(id) {
+                            keys.insert(id.into(),serde_json::json!({"active":!revoked,"fingerprint":hex::encode(Sha256::digest(k.to_sec1_point(false).as_bytes()))}));
+                        }
+                    }
+                }
+                Ok((
+                    Reply::success(
+                        serde_json::json!({"machine_id":self.config.machine_id,"authorized_until":destination_deadline,"origins":access.as_ref().map(|a| &a.origins),"revision":access.map(|a|a.revision),"keys":keys}),
+                    ),
+                    None,
+                ))
+            }
             Request::ApproveReceipt { .. } => {
                 anyhow::bail!("receipt approval requires receipt-only transport")
             }
@@ -552,6 +646,15 @@ impl Broker {
                     spec.timeout_secs <= self.config.max_execution_secs,
                     "execution timeout exceeds administrator maximum"
                 );
+                let access = Access::current(&self.db)?;
+                match (&access, &proof) {
+                    (Some(a), Some(p)) => {
+                        ensure!(uid == self.config.agent_uid, "agent role required");
+                        a.verify(p, &spec, time)?;
+                    }
+                    (None, None) => (),
+                    _ => anyhow::bail!("origin proof and destination configuration disagree"),
+                }
                 execution::validate_executable(&spec, self.development)?;
                 if let crate::protocol::Command::Argv { argv } = &mut spec.command {
                     argv[0] = fs::canonicalize(&argv[0])?
@@ -565,13 +668,35 @@ impl Broker {
                     |r| r.get(0),
                 )?;
                 ensure!(count == 0, "another request is pending or running");
-                let envelope = Envelope::new(
-                    &self.config.machine_id,
-                    spec,
-                    time,
-                    self.config.approval_ttl_secs,
-                )?;
-                let tx = self.db.transaction()?;
+                // Freeze the earlier deadline into the signed request and native countdown.
+                let mut ttl = self.config.approval_ttl_secs;
+                if let Some(deadline) = destination_deadline {
+                    ensure!(time < deadline, "destination authorization expired");
+                    ttl = ttl.min(deadline - time);
+                }
+                let mut envelope = Envelope::new(&self.config.machine_id, spec, time, ttl)?;
+                let tx = self
+                    .db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                ensure!(
+                    Access::current(&tx)?.map(|a| a.revision)
+                        == access.as_ref().map(|a| a.revision),
+                    "policy changed during request"
+                );
+                if let (Some(a), Some(p)) = (access, proof) {
+                    ensure!(
+                        a.approvers
+                            .iter()
+                            .any(|g| a.grant(&g.key_id, &p.name, &envelope.spec, time).is_ok()),
+                        "no eligible approving key"
+                    );
+                    tx.execute(
+                        "INSERT INTO origin_nonces(nonce,issued) VALUES(?1,?2)",
+                        params![p.nonce, i64::try_from(p.timestamp)?],
+                    )
+                    .context("origin request already used")?;
+                    envelope.origin = Some(p.name);
+                }
                 tx.execute(
                     "INSERT INTO requests(id,envelope,state) VALUES(?1,?2,'pending')",
                     params![envelope.id, serde_json::to_string(&envelope)?],
@@ -587,18 +712,30 @@ impl Broker {
                 let (env, state, _) = self.load(&id)?;
                 Ok((
                     Reply::success(
-                        serde_json::json!({"id":id,"state":state,"pending": if state == State::Pending {Some(env.view()?)} else {None},"output_shared":self.output_shared(&id)?,"outcome":self.results.get(&id)}),
+                        serde_json::json!({"id":id,"state":state,"pending": if state == State::Pending {Some(env.view()?)} else {None},"output_shared":self.output_shared(&id)?,"outcome":self.results.get(&id),"status":crate::status::report(&env,state.as_str(),self.output_shared(&id)?,self.results.get(&id))}),
                     ),
                     None,
                 ))
             }
-            Request::CancelExecution { id } => {
-                let (_, state, _) = self.load(&id)?;
+            Request::DenyExecution { id } => {
                 ensure!(
-                    state == State::Pending,
+                    uid == self.config.approver_uid,
+                    "review identity required for denial"
+                );
+                ensure!(
+                    self.close_pending(&id, State::Denied)?,
+                    "only pending requests can be denied"
+                );
+                Ok((
+                    Reply::success(serde_json::json!({"id":id,"state":"denied"})),
+                    None,
+                ))
+            }
+            Request::CancelExecution { id } => {
+                ensure!(
+                    self.close_pending(&id, State::Cancelled)?,
                     "only pending requests can be cancelled"
                 );
-                self.transition(&id, State::Cancelled, None, None)?;
                 Ok((
                     Reply::success(serde_json::json!({"id":id,"state":"cancelled"})),
                     None,
@@ -619,7 +756,8 @@ impl Broker {
                     [&key_id],
                     |row| row.get(0),
                 )?;
-                ensure!(!revoked, "approving key is revoked");
+                let access = Access::current(&tx)?;
+                ensure!(!revoked || access.is_some(), "approving key is revoked");
                 let (env, state, attempts) = self.load(&id)?;
                 ensure!(
                     state == State::Pending && time < env.expires_at,
@@ -630,7 +768,17 @@ impl Broker {
                     env.spec.timeout_secs <= self.config.max_execution_secs,
                     "execution timeout exceeds administrator maximum"
                 );
-                let key = self.key(&key_id)?;
+                let key = if let Some(a) = access {
+                    let g = a.grant(
+                        &key_id,
+                        env.origin.as_deref().context("missing origin")?,
+                        &env.spec,
+                        time,
+                    )?;
+                    ApprovalKey::parse(&g.public_key)?
+                } else {
+                    self.key(&key_id)?
+                };
                 ensure!(signature.len() <= 144, "approval signature is too long");
                 let signature = hex::decode(signature)?;
                 ensure!(env.version == 2, "unsupported approval version");
@@ -679,7 +827,54 @@ impl Broker {
         }
     }
     pub fn running(&mut self, id: &str) -> Result<()> {
-        self.transition(id, State::Running, None, None)
+        // Serialize the launch decision with enrollment changes. A key ID can be
+        // reused, so consulting only the current revoked set would miss re-pairing.
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (key, consumed): (String, i64) = tx
+            .query_row(
+                "SELECT r.key_id,a.seq FROM requests r JOIN audit a
+             ON a.id=r.id AND a.key_id=r.key_id
+             WHERE r.id=?1 AND r.state='consumed' AND a.event='consumed'",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("request is not queued for execution")?;
+        let retired: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revoked_keys WHERE id=?1)
+             OR EXISTS(SELECT 1 FROM audit WHERE key_id=?1 AND seq>?2
+                       AND event IN ('key_revoked','key_pairing_started','key_paired'))",
+            params![key, consumed],
+            |row| row.get(0),
+        )?;
+        let retired = if let Some(a) = Access::current(&tx)? {
+            let raw: String =
+                tx.query_row("SELECT envelope FROM requests WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+            let env: Envelope = serde_json::from_str(&raw)?;
+            let time = now();
+            time >= env.expires_at
+                || time < env.created_at
+                || a.grant(
+                    &key,
+                    env.origin.as_deref().context("missing origin")?,
+                    &env.spec,
+                    time,
+                )
+                .is_err()
+        } else {
+            retired
+        };
+        if retired {
+            Self::record_transition(&tx, id, State::Cancelled, Some(&key), Some(false))?;
+            tx.commit()?;
+            anyhow::bail!("approval key retired before launch");
+        }
+        Self::record_transition(&tx, id, State::Running, None, None)?;
+        tx.commit()?;
+        Ok(())
     }
     fn output_shared(&self, id: &str) -> Result<bool> {
         Ok(self.db.query_row(
@@ -689,7 +884,17 @@ impl Broker {
         )?)
     }
     pub fn finish(&mut self, id: &str, mut outcome: Outcome) -> Result<()> {
-        self.transition(id, State::Complete, None, None)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM requests WHERE id=?1 AND state IN ('consumed','running'))",
+            [id],
+            |row| row.get(0),
+        )?;
+        ensure!(active, "request cannot accept an execution result");
+        Self::record_transition(&tx, id, State::Complete, None, None)?;
+        tx.commit()?;
         if !self.output_shared(id)? {
             outcome.stdout.clear();
             outcome.stderr.clear();
@@ -758,6 +963,16 @@ mod clock_tests {
 
     #[test]
     fn approval_rechecks_time_after_lock_and_before_consumption() {
+        check_approval_window(None, 400);
+        check_approval_window(Some(900), 400);
+    }
+
+    #[test]
+    fn shorter_destination_deadline_is_signed_and_enforced() {
+        check_approval_window(Some(130), 130);
+    }
+
+    fn check_approval_window(deadline: Option<u64>, end: u64) {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         fs::create_dir(dir.path().join("keys")).unwrap();
@@ -782,18 +997,23 @@ mod clock_tests {
         .unwrap();
         let fixture: crate::protocol::PendingView =
             serde_json::from_str(include_str!("../ui/test/fixture.json")).unwrap();
+        let request = || Request::RequestExecution {
+            spec: fixture.envelope.spec.clone(),
+        };
+        if let Some(limit) = deadline {
+            for t in [limit, limit + 1] {
+                assert!(broker
+                    .handle_decision(request(), uid, || t, false, deadline)
+                    .is_err());
+            }
+        }
         let (reply, _) = broker
-            .handle(
-                Request::RequestExecution {
-                    spec: fixture.envelope.spec,
-                },
-                uid,
-                100,
-            )
+            .handle_decision(request(), uid, || 100, false, deadline)
             .unwrap();
         let pending: crate::protocol::PendingView =
             serde_json::from_value(reply.value().unwrap()).unwrap();
         let envelope = pending.envelope;
+        assert_eq!(envelope.expires_at, end);
         let approval = || Request::Approve {
             id: envelope.id.clone(),
             key_id: "test".into(),
@@ -804,7 +1024,7 @@ mod clock_tests {
                     .to_bytes(),
             ),
         };
-        for times in [[100, 400, 400], [100, 100, 400], [100, 100, 99]] {
+        for times in [[100, end, end], [100, 100, end], [100, 100, 99]] {
             let index = Cell::new(0);
             assert!(broker
                 .handle_with_clock(approval(), uid, || {
@@ -815,7 +1035,7 @@ mod clock_tests {
                 .is_err());
             assert_eq!(broker.load(&envelope.id).unwrap().1, State::Pending);
         }
-        let (_, job) = broker.handle(approval(), uid, 101).unwrap();
+        let (_, job) = broker.handle(approval(), uid, end - 1).unwrap();
         assert!(job.is_some());
         drop(job);
     }

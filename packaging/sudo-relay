@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 # sudo-relay user CLI
 """Inspect local routes and prepare explicit, human-reviewed setup steps."""
+
 import argparse
 import base64
 import hashlib
@@ -17,23 +18,32 @@ import tempfile
 import time
 import uuid
 
-VERSION = "0.1.0-alpha.2"
+VERSION = "0.1.0-alpha.3"
 MAC = Path("/Library/Application Support/sudo-relay")
 ADMIN = Path("/usr/local/libexec/sudo-relay/admin.py")
 PYTHON = "/usr/bin/python3"
 OS = platform.system()
 DESTINATION_FILES = (
-    "preview/admin.py", "preview/approval.html", "preview/launcher.py",
-    "preview/channel.py", "preview/channel_setup.py", "preview/ssh_stdio.py",
-    "preview/install_context.py", "security-lab/integrated-sudo/launcher.py",
-    "target/release/mcp-server", "target/release/sudo-relay-preview",
+    "preview/admin.py",
+    "preview/approval.html",
+    "preview/launcher.py",
+    "preview/channel.py",
+    "preview/channel_setup.py",
+    "preview/ssh_stdio.py",
+    "preview/install_context.py",
+    "security-lab/integrated-sudo/launcher.py",
+    "target/release/mcp-server",
+    "target/release/sudo-relay-preview",
     "security-lab/sudo-prototype/target/release/approval-gate",
     "security-lab/sudo-prototype/target/release/libsudo_relay_pam_prototype.so",
 )
-EXTENDED_FILES = ("preview/artifact_stage.py", "preview/traditional_policy.py")
+EXTENDED_FILES = ("preview/artifact_stage.py","preview/traditional_policy.py")
 DSM_FILES = (
     "preview/dsm/inspect-identities.py",
-    "preview/dsm_channel.py", "preview/dsm_setup.py", "preview/dsm_policy.py", "preview/dsm_runtime.py",
+    "preview/dsm_channel.py",
+    "preview/dsm_setup.py",
+    "preview/dsm_policy.py",
+    "preview/dsm_runtime.py",
     "security-lab/sudo-prototype/target/release/grant-sign",
 )
 
@@ -54,12 +64,21 @@ def protected(path):
 
 
 def service(*args):
-    return subprocess.run(args, timeout=5, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL).returncode == 0
+    return (
+        subprocess.run(
+            args, timeout=5, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ).returncode
+        == 0
+    )
 
 
 def mac_target(path, check):
-    for name in ("adapter.json", "mac_mcp.py", "enrollment.json"):
+    destination_only = path.name == "mac-console" and not os.path.lexists(path / "adapter.json")
+    for name in (
+        ("enrollment.json", "renew.py")
+        if destination_only
+        else ("adapter.json", "mac_mcp.py", "enrollment.json")
+    ):
         protected(path / name)
     data = json.loads((path / "enrollment.json").read_bytes())
     target = identifier(data["machine_id"])
@@ -69,36 +88,53 @@ def mac_target(path, check):
     if path.name == "mac-console":
         protected(path / "policy.json")
         policy = json.loads((path / "policy.json").read_bytes())
-        if (policy["config"]["machine_id"] != target or type(policy["authorized_until"]) is not int
-                or not 0 < policy["authorized_until"] <= 253402300799):
+        if (
+            policy["config"]["machine_id"] != target
+            or type(policy["authorized_until"]) is not int
+            or not 0 < policy["authorized_until"] <= 253402300799
+        ):
             raise ValueError("Invalid local trial policy")
         item["expires_unix"] = policy["authorized_until"]
         if item["expires_unix"] <= time.time():
             item["state"] = "expired"
         if check:
             for role in ("broker", "agent"):
-                item[role + "_loaded"] = service("/bin/launchctl", "print",
-                    "system/com.brandonscript.sudo-relay." + role)
+                item[role + "_loaded"] = service(
+                    "/bin/launchctl", "print", "system/com.brandonscript.sudo-relay." + role
+                )
                 if not item[role + "_loaded"] and item["state"] != "expired":
                     item["state"] = "unloaded"
-    if item["state"] == "configured":
+    if destination_only:
+        item["role"] = "destination"
+    elif item["state"] == "configured":
         item["mcp"] = [PYTHON, "-I", str(path / "mac_mcp.py"), str(path / "adapter.json")]
+    profile = path / "sudo-relay.app/Contents/embedded.provisionprofile"
+    if check and not destination_only and profile.exists():
+        try:
+            item.update(profile_status(profile, time.time()))
+            if item["profile_state"] == "expired":
+                item["state"] = "profile expired"
+                item.pop("mcp", None)
+        except (OSError, ValueError, subprocess.SubprocessError, KeyError):
+            item["profile_state"] = "unverified"
     return item
 
 
-def chat_route(alias):
+def chat_route(alias, check=True):
     if OS != "Linux" or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}", alias):
         raise ValueError("Expected a Linux chat route alias")
     bridge = Path.home() / ".local/lib/sudo-relay/mcp_bridge.py"
     endpoint = Path("/run/user") / str(os.getuid()) / "sudo-relay/current" / alias
-    for path, kind in ((bridge, stat.S_ISREG), (endpoint, stat.S_ISSOCK)):
+    for path, kind in ((bridge, stat.S_ISREG), (endpoint, stat.S_ISSOCK)) if check else ():
         info = path.lstat()
         if not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise ValueError("Missing or unsafe chat route")
-    if not os.access("/usr/bin/socat", os.X_OK):
+    if check and not os.access("/usr/bin/socat", os.X_OK):
         raise ValueError("Install socat on the chat host")
-    return dict(command=PYTHON, args=["-I", str(bridge), "--relay-hop", "/usr/bin/socat",
-                                     "STDIO", "UNIX-CONNECT:" + str(endpoint)])
+    return dict(
+        command=PYTHON,
+        args=["-I", str(bridge), "--relay-hop", "/usr/bin/socat", "STDIO", "UNIX-CONNECT:" + str(endpoint)],
+    )
 
 
 def inventory(check):
@@ -116,8 +152,9 @@ def inventory(check):
             item = dict(role="destination", sponsor_uid=uid, state="helper installed")
             if check:
                 for role, prefix in (("broker", "sudo-relay-"), ("transport", "sudo-relay-ssh-")):
-                    item[role + "_active"] = service("/usr/bin/systemctl", "is-active", "--quiet",
-                                                    prefix + str(uid) + ".service")
+                    item[role + "_active"] = service(
+                        "/usr/bin/systemctl", "is-active", "--quiet", prefix + str(uid) + ".service"
+                    )
                     if not item[role + "_active"]:
                         item["state"] = "inactive or inaccessible"
             yield item
@@ -171,9 +208,11 @@ def transport_keys(folder):
 
 
 def fingerprints(values):
-    return {name: "SHA256:" + base64.b64encode(hashlib.sha256(
-            base64.b64decode(key.split()[1])).digest()).decode().rstrip("=")
-            for name, key in zip(("agent", "review"), values)}
+    return {
+        name: "SHA256:"
+        + base64.b64encode(hashlib.sha256(base64.b64decode(key.split()[1])).digest()).decode().rstrip("=")
+        for name, key in zip(("agent", "review"), values)
+    }
 
 
 def keys(parent):
@@ -181,12 +220,49 @@ def keys(parent):
         raise ValueError("Generate transport keys on the approving Mac")
     folder = Path(tempfile.mkdtemp(prefix="sudo-relay-transport-", dir=parent.resolve(strict=True)))
     for role in ("agent", "review"):
-        subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "",
-                        "-f", str(folder / role)], check=True, timeout=30, stdin=subprocess.DEVNULL)
-    return dict(directory=str(folder), fingerprints=fingerprints(transport_keys(folder)), note="Keep private keys here. Transfer only agent.pub and review.pub.")
+        subprocess.run(
+            ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(folder / role)],
+            check=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+        )
+    return dict(
+        directory=str(folder),
+        fingerprints=fingerprints(transport_keys(folder)),
+        note="Keep private keys here. Transfer only agent.pub and review.pub.",
+    )
 
 
 def setup(args):
+    if args.remote_mac:
+        if OS != "Darwin" or not args.source or args.authorized_until or args.physical_host or args.dsm_plan:
+            raise ValueError("Use --source and --remote-mac on the approving Mac")
+        tool = args.source.resolve(strict=True) / "preview/package_remote_mac.py"
+        path = args.remote_mac.resolve(strict=True)
+        if not tool.is_file() or not path.is_file() or path.stat().st_size > 16384:
+            raise ValueError("Expected a reviewed checkout and a small setup plan")
+        raw = path.read_bytes()
+        doc = json.loads(raw, object_pairs_hook=unique_fields)
+        if type(doc) is not dict or set(doc) - {"existing"} != set(
+            "archive sha targets identity host account uid number hostkey public key_id".split()
+        ):
+            raise ValueError("Unexpected remote Mac plan fields")
+        if "existing" in doc:
+            identifier(doc["existing"])
+            if doc["key_id"] == "human":
+                raise ValueError("Choose a distinct device- key ID")
+        return plan(
+            ("Prepare an additional reviewer for " if "existing" in doc else "Prepare signed setup kits for ")
+            + str(doc["account"])
+            + " on "
+            + str(doc["host"])
+            + ". Review the files before installing.",
+            PYTHON,
+            "-IB",
+            tool,
+            path,
+            hashlib.sha256(raw).hexdigest(),
+        )
     if args.route is not None:
         return chat_route(args.route)
     if args.keys:
@@ -203,15 +279,19 @@ def setup(args):
     if args.channel:
         protected(ADMIN)
         public = transport_keys(args.channel)
-        result = admin("Compare both fingerprints by role with the Mac before configuring SSH.",
-                       ADMIN, "configure-channel", *public)
+        result = admin(
+            "Compare both fingerprints by role with the Mac before configuring SSH.",
+            ADMIN,
+            "configure-channel",
+            *public,
+        )
         result["fingerprints"] = fingerprints(public)
         return result
     root = args.source.resolve(strict=True)
-    extended = any((root / name).exists() for name in EXTENDED_FILES)
+    extended=any((root / name).exists() for name in EXTENDED_FILES)
     if not extended and (args.physical_host or args.dsm_plan or args.authorized_until):
         raise ValueError("This source supports VM installation only, without a destination deadline")
-    required = DESTINATION_FILES + (EXTENDED_FILES if extended else ())
+    required=DESTINATION_FILES+(EXTENDED_FILES if extended else ())
     for name in required + (DSM_FILES if args.dsm_plan else ()):
         path = root / name
         if not path.is_file() or path.is_symlink() or path.resolve() != path:
@@ -236,23 +316,960 @@ def setup(args):
         operation = ["install"] + (["--physical-host"] if args.physical_host else [])
     if args.authorized_until:
         from datetime import datetime, timezone
+
         date = datetime.strptime(args.authorized_until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
         if date.strftime("%Y-%m-%dT%H:%M:%SZ") != args.authorized_until or date.timestamp() <= time.time():
             raise ValueError("Choose a future UTC deadline")
         operation.extend(["--authorized-until", args.authorized_until])
-    return admin("Review the checkout and binaries before installing. This changes services and policy."
-                 + ("" if args.authorized_until else " No authorization deadline selected."),
-                 root / "preview/admin.py", *operation)
+    return admin(
+        "Review the checkout and binaries before installing. This changes services and policy."
+        + ("" if args.authorized_until else " No authorization deadline selected."),
+        root / "preview/admin.py",
+        *operation,
+    )
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate field " + key)
+        result[key] = value
+    return result
+
+
+def config_routes():
+    if OS != "Darwin":
+        raise ValueError("Inspect pairings on the approving Mac")
+    routes = []
+    for target in inventory(False):
+        if target.get("role") == "destination":
+            continue
+        if "device" not in target:
+            raise ValueError("Unreadable pairing")
+        name = "mac-console" if "expires_unix" in target else target["target"]
+        data = json.loads((MAC / name / "enrollment.json").read_bytes(), object_pairs_hook=unique_fields)
+        key = data["signing_key"]
+        if not re.fullmatch("p256-sha256:04[0-9a-f]{128}", key):
+            raise ValueError("Invalid approval key")
+        routes.append(
+            dict(
+                destination=target["device"],
+                machine_id=target["target"],
+                account=data["account"],
+                policy=data.get("command_policy", "id-only"),
+                approver=os.uname().nodename,
+                key_id=data["signing_key_id"],
+                key_sha256=hashlib.sha256(bytes.fromhex(key.split(":")[1])).hexdigest(),
+                request_from=[os.uname().nodename],
+            )
+        )
+    if not routes:
+        raise ValueError("No approving routes on this Mac")
+    return dict(version=1, routes=routes)
+
+
+def load_config(path):
+    if not path.is_file() or path.stat().st_size > 65536:
+        raise ValueError("Expected a regular configuration file up to 64 KiB")
+    doc = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    if (
+        type(doc) is not dict
+        or set(doc) != {"version", "routes"}
+        or type(doc["version"]) is not int
+        or doc["version"] != 1
+        or type(doc["routes"]) is not list
+        or not 1 <= len(doc["routes"]) <= 128
+    ):
+        raise ValueError("Expected version 1 and 1–128 routes")
+    seen = set()
+    fields = {
+        "destination",
+        "machine_id",
+        "account",
+        "policy",
+        "approver",
+        "key_id",
+        "key_sha256",
+        "request_from",
+    }
+    for route in doc["routes"]:
+        if (
+            type(route) is not dict
+            or set(route) not in (fields, fields | {"name"})
+            or any(type(route[k]) is not str for k in fields - {"request_from"})
+        ):
+            raise ValueError("Missing, unknown, or mistyped route field")
+        name = route.get("name", route["destination"])
+        if (
+            type(name) is not str
+            or not 1 <= len(name) <= 64
+            or not name.isprintable()
+            or name.strip() != name
+        ):
+            raise ValueError("Choose a printable device name of 1–64 characters")
+        sources = route["request_from"]
+        if (
+            type(sources) is not list
+            or not sources
+            or any(
+                type(h) is not str or not re.fullmatch("[A-Za-z0-9][A-Za-z0-9._-]{0,99}", h)
+                for h in [*sources, route["approver"], route["destination"], route["account"]]
+            )
+            or len(set(h.lower() for h in sources)) != len(sources)
+        ):
+            raise ValueError("Invalid host, account, or duplicate origin")
+        if (
+            route["policy"] not in ("id-only", "approved-argv-v1")
+            or not re.fullmatch(r"human|human-owner|device-[A-Za-z0-9_-]{1,57}", route["key_id"])
+            or not re.fullmatch("[a-f0-9]{64}", route["key_sha256"])
+        ):
+            raise ValueError("Invalid policy or signing identity")
+        key = (identifier(route["machine_id"]), route["key_id"])
+        if key in seen:
+            raise ValueError("Duplicate destination and approving key ID")
+        seen.add(key)
+    return doc
+
+
+def config_check(path, installed):
+    doc = load_config(path)
+    if installed:
+        current = {(r["machine_id"], r["key_id"]): r for r in config_routes()["routes"]}
+        local = [r for r in doc["routes"] if r["approver"] == os.uname().nodename]
+        if not local:
+            raise ValueError("No route for this approving Mac")
+        for r in local:
+            actual = current.pop((r["machine_id"], r["key_id"]), None)
+            if not actual or any(r[k] != actual[k] for k in r if k not in ("request_from", "name")):
+                raise ValueError("Pairing mismatch for " + r["destination"])
+        if current:
+            raise ValueError("Installed destinations missing from config")
+    return dict(
+        ok=True,
+        count=len(local) if installed else len(doc["routes"]),
+        pairings_checked=installed,
+        note="Request origins describe intent only. No access changed or connectivity tested.",
+    )
+
+
+def comparison(data):
+    fields = [
+        "sudo-relay/mac-comparison/v1",
+        identifier(data["machine_id"]),
+        data["machine_name"],
+        data["account"],
+        data["command_policy"],
+        data["signing_key_id"],
+        data["signing_key"],
+    ]
+    if data["purpose"] not in ("mac-console-v1", "mac-remote-v1") or not re.fullmatch(
+        "p256-sha256:04[0-9a-f]{128}", data["signing_key"]
+    ):
+        raise ValueError("Expected a Mac pairing")
+    short = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()[:8].upper()
+    return short[:4] + "-" + short[4:]
+
+
+def pairing_code(target):
+    if OS != "Darwin":
+        raise ValueError("Mac pairing required")
+    path = MAC / (target or "mac-console") / "enrollment.json"
+    protected(path)
+    data = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    if (target and target != data["machine_id"]) or data["approver_uid"] != os.getuid():
+        raise ValueError("Wrong account or destination")
+    return dict(
+        device=data["machine_name"],
+        account=data["account"],
+        target=data["machine_id"],
+        comparison_code=comparison(data),
+        note="Compare on both Macs. This code cannot grant access.",
+    )
+
+
+def renewal(days, apply):
+    if OS not in ("Darwin", "Linux") or not 1 <= days <= 30:
+        raise ValueError("Choose 1–30 days on the destination")
+    if OS == "Linux":
+        protected(ADMIN)
+        deadline = int(time.time()) + days * 86400
+        note = (
+            "Extend this Linux or DSM destination through "
+            + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(deadline))
+            + ". Restart only the broker."
+        )
+        if not apply:
+            return dict(note=note)
+        confirm(note + " Continue?")
+        subprocess.run(["/usr/bin/sudo", "-k", PYTHON, "-IB", str(ADMIN), "renew", str(deadline)], check=True)
+        return dict(note="Broker restarted. Check the remote deadline with client probe.")
+    base = MAC / "mac-console"
+    protected(base / "enrollment.json")
+    protected(base / "policy.json")
+    data = json.loads((base / "enrollment.json").read_bytes())
+    policy = json.loads((base / "policy.json").read_bytes())
+    target = identifier(data["machine_id"])
+    now = int(time.time())
+    if (
+        data["purpose"] != "mac-console-v1"
+        or data["command_policy"] != "id-only"
+        or data["signing_key_id"] != "human"
+        or data["approver_uid"] != os.getuid()
+        or data["machine_name"] != os.uname().nodename
+        or policy["config"]["machine_id"] != target
+        or type(policy["authorized_until"]) is not int
+        or policy["authorized_until"] >= now + days * 86400
+    ):
+        raise ValueError("Choose a later deadline for this Touch ID, id-only Mac")
+    deadline = now + days * 86400
+    helper = base / "renew.py"
+    note = (
+        f"{data['machine_name']} · {days} days · Touch ID for /usr/bin/id -u only\n"
+        + time.strftime("Ends %b %d, %Y at %H:%M UTC", time.gmtime(deadline))
+        + "\nRestarts the relay. The signing profile keeps its own expiry date."
+    )
+    if not apply:
+        return dict(ok=True, note=note, helper_installed=helper.is_file(), applied=False)
+    protected(helper)
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("Apply renewal in an interactive terminal")
+    print(note)
+    if input("Renew this Mac? [y/N] ").strip().lower() not in ("y", "yes"):
+        raise ValueError("Renewal cancelled")
+    subprocess.run(
+        [
+            "/usr/bin/sudo",
+            "-k",
+            PYTHON,
+            "-I",
+            "-B",
+            str(helper),
+            target,
+            str(policy["authorized_until"]),
+            str(deadline),
+        ],
+        check=True,
+    )
+    if json.loads((base / "policy.json").read_bytes())["authorized_until"] != deadline:
+        raise ValueError("Deadline unconfirmed. Check doctor before retrying.")
+    return dict(note="Renewal verified. Run sudo-relay doctor to check the services.")
+
+
+def confirm(question):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("Use an interactive terminal")
+    if input(question + " [y/N] ").strip().lower() not in ("y", "yes"):
+        raise ValueError("Cancelled")
+
+
+def profile_status(path, now):
+    import plistlib
+    import datetime
+
+    protected(path)
+    raw = subprocess.check_output(
+        ["/usr/bin/security", "cms", "-D", "-i", str(path)], stderr=subprocess.DEVNULL, timeout=10
+    )
+    expires = plistlib.loads(raw)["ExpirationDate"]
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=datetime.timezone.utc)
+    end = int(expires.timestamp())
+    return dict(
+        profile_expires=end,
+        profile_state="expired"
+        if end <= now
+        else "expires within 7 days"
+        if end - now <= 604800
+        else "valid",
+    )
+
+
+def boot(action, apply):
+    if OS != "Darwin":
+        raise ValueError("Mac launchd only")
+    base = MAC / "mac-console"
+    protected(base / "policy.json")
+    policy = json.loads((base / "policy.json").read_bytes())
+    target = identifier(policy["config"]["machine_id"])
+    deadline = policy["authorized_until"]
+    names = ["com.brandonscript.sudo-relay." + r for r in ("broker", "agent")]
+    paths = [Path("/Library/LaunchDaemons") / (n + ".plist") for n in names]
+    registered = []
+    for path, role in zip(paths, ("broker", "agent")):
+        if os.path.lexists(path):
+            protected(path)
+            protected(base / (role + ".plist"))
+            if path.read_bytes() != (base / (role + ".plist")).read_bytes():
+                raise ValueError("Registration differs from the installed job")
+            registered.append(role)
+    if len(registered) == 1:
+        raise ValueError("Partial registration. Inspect both jobs before recovery")
+    if action == "status":
+        if apply:
+            raise ValueError("Status is read-only")
+        return dict(
+            target=target,
+            registered=bool(registered),
+            loaded=[n for n in names if service("/bin/launchctl", "print", "system/" + n)],
+        )
+    enable = action == "enable"
+    if enable == bool(registered):
+        raise ValueError("Jobs already in that state")
+    if enable and deadline <= time.time() + 120:
+        raise ValueError("Renew the destination first")
+    note = (
+        "Register" if enable else "Unregister"
+    ) + " both relay jobs at boot. Restart both jobs now. Keep the current deadline."
+    if not apply:
+        return dict(note=note)
+    helper = base / "renew.py"
+    protected(helper)
+    confirm(note + " Continue?")
+    subprocess.run(
+        [
+            "/usr/bin/sudo",
+            "-k",
+            PYTHON,
+            "-IB",
+            str(helper),
+            target,
+            str(deadline),
+            "register" if enable else "unregister",
+        ],
+        check=True,
+    )
+    result = boot("status", False)
+    if result["registered"] != enable or len(result["loaded"]) != 2:
+        raise ValueError("Registration unconfirmed. Inspect boot status")
+    return result
+
+
+def manage_access(action, data=None):
+    if OS == "Darwin":
+        path = MAC / "mac-console/mac-console"
+        protected(path)
+        argv = [str(path), action]
+    elif OS == "Linux":
+        protected(ADMIN)
+        argv = [PYTHON, "-IB", str(ADMIN), action]
+    else:
+        raise ValueError("Unsupported destination")
+    raw = subprocess.check_output(["/usr/bin/sudo", "-k", *argv], input=data, timeout=120)
+    return json.loads(raw, object_pairs_hook=unique_fields)
+
+
+def validate_access(doc):
+    def fields(item, names):
+        if type(item) is not dict or set(item) != set(names.split()):
+            raise ValueError("Unexpected access policy fields")
+
+    def label(name):
+        if not isinstance(name, str) or not re.fullmatch("[A-Za-z0-9_-]{1,64}", name):
+            raise ValueError("Invalid key name")
+
+    fields(doc, "machine_id revision origins approvers")
+    identifier(doc["machine_id"])
+    if type(doc["revision"]) is not int or not 1 <= doc["revision"] < 2**63:
+        raise ValueError("Invalid revision")
+    for group in ("origins", "approvers"):
+        if type(doc[group]) is not list or len(doc[group]) > 32:
+            raise ValueError("Expected at most 32 entries")
+    keys, hosts, ids = set(), set(), set()
+    for entry in doc["origins"]:
+        fields(entry, "name public_key")
+        name, key = entry["name"], entry["public_key"]
+        label(name)
+        if name in hosts or key in keys or not re.fullmatch("[a-f0-9]{64}", key):
+            raise ValueError("Invalid or duplicate origin")
+        hosts.add(name)
+        keys.add(key)
+    for entry in doc["approvers"]:
+        fields(entry, "key_id public_key scope expires origins")
+        kid, key, sources = entry["key_id"], entry["public_key"], entry["origins"]
+        label(kid)
+        if (
+            kid in ids
+            or not re.fullmatch("human|device-[A-Za-z0-9_-]{1,57}", kid)
+            or key in keys
+            or not re.fullmatch("p256-sha256:04[0-9a-f]{128}", key)
+            or type(entry["expires"]) is not int
+            or not 0 < entry["expires"] <= 253402300799
+            or entry["scope"] not in ("id-only", "approved-argv-v1")
+            or type(sources) is not list
+            or not sources
+            or len(set(sources)) != len(sources)
+            or not set(sources) <= hosts
+        ):
+            raise ValueError("Invalid or duplicate approver, scope, deadline, or origin")
+        ids.add(kid)
+        keys.add(key)
+    return doc
+
+
+def access_bytes(doc):
+    data = json.dumps(validate_access(doc), sort_keys=True, separators=(",", ":")).encode()
+    if len(data) > 65536:
+        raise ValueError("Policy too large")
+    return data
+
+
+def access_plan(path):
+    if not path.is_file() or path.stat().st_size > 65536:
+        raise ValueError("Expected a policy file up to 64 KiB")
+    return validate_access(json.loads(path.read_bytes(), object_pairs_hook=unique_fields))
+
+
+def policy_summary(doc):
+    value = access_bytes(doc)
+    fingerprint = hashlib.sha256(value).hexdigest()
+    return dict(
+        target=doc["machine_id"],
+        revision=doc["revision"],
+        sha256=fingerprint,
+        comparison=fingerprint[:4].upper() + "-" + fingerprint[4:8].upper(),
+        origins=[v["name"] for v in doc["origins"]],
+        approvers=[
+            dict(
+                key_id=v["key_id"],
+                fingerprint=hashlib.sha256(bytes.fromhex(v["public_key"][12:])).hexdigest(),
+                origins=v["origins"],
+                scope=v["scope"],
+                expires_utc=time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(v["expires"])),
+            )
+            for v in doc["approvers"]
+        ],
+    )
+
+
+def read_pairing(target):
+    if OS != "Darwin":
+        raise ValueError("Read signing identities on the approving Mac")
+    root = MAC / target
+    if not root.exists():
+        root = MAC / "mac-console"
+    path = root / "enrollment.json"
+    protected(path)
+    e = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    if e["machine_id"] != target or e["approver_uid"] != os.getuid():
+        raise ValueError("Wrong machine or account")
+    return e
+
+
+def draft_access(args):
+    if args.apply or not args.origin or not args.public_key or not args.days or not 1 <= args.days <= 30:
+        raise ValueError("Provide --origin, --public-key, and --days 1–30. Drafts cannot apply changes.")
+    e = read_pairing(args.draft)
+    scope = e.get("command_policy") or "id-only"
+    if args.scope == "approved-argv-v1" and scope != "approved-argv-v1":
+        raise ValueError("Scope exceeds this pairing")
+    return validate_access(
+        dict(
+            machine_id=args.draft,
+            revision=args.revision,
+            origins=[dict(name=args.origin, public_key=args.public_key)],
+            approvers=[
+                dict(
+                    key_id=e["signing_key_id"],
+                    public_key=e["signing_key"],
+                    scope=args.scope,
+                    origins=[args.origin],
+                    expires=int(time.time()) + 86400 * args.days,
+                )
+            ],
+        )
+    )
+
+
+def verify_endpoint(doc):
+    e = read_pairing(doc["machine_id"])
+    grant = next((g for g in doc["approvers"] if g["key_id"] == e["signing_key_id"]), None)
+    if not grant or grant["public_key"] != e["signing_key"] or grant["expires"] <= time.time():
+        raise ValueError("This approver is absent, expired, or has a different key")
+    if grant["scope"] != "id-only" and grant["scope"] != e.get("command_policy"):
+        raise ValueError("Scope exceeds the enrolled reviewer")
+    return policy_summary(doc)
+
+
+def amend_access(path, add=None, revoke=None, rotate=None, extend=None, allow=None, drop=None):
+    raw = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    if isinstance(raw, dict) and set(raw) == {"machine_id", "policy"}:
+        if not raw["policy"] or raw["machine_id"] != raw["policy"]["machine_id"]:
+            raise ValueError("Missing or mismatched installed policy")
+        raw = raw["policy"]
+    doc = validate_access(raw)
+    doc["revision"] += 1
+    if drop:
+        if not any(o["name"] == drop for o in doc["origins"]):
+            raise ValueError("Unknown origin")
+        doc["origins"] = [o for o in doc["origins"] if o["name"] != drop]
+        for g in doc["approvers"]:
+            g["origins"] = [n for n in g["origins"] if n != drop]
+        doc["approvers"] = [g for g in doc["approvers"] if g["origins"]]
+    elif add:
+        incoming = access_plan(add)
+        if (incoming["machine_id"], incoming["revision"]) != (doc["machine_id"], doc["revision"]):
+            raise ValueError("Draft must match the destination and next revision")
+        for origin in incoming["origins"]:
+            if origin not in doc["origins"]:
+                doc["origins"].append(origin)
+        for grant in incoming["approvers"]:
+            existing = next((g for g in doc["approvers"] if g["key_id"] == grant["key_id"]), None)
+            if existing is None:
+                doc["approvers"].append(grant)
+            elif all(existing[k] == grant[k] for k in ("public_key", "scope", "expires")):
+                existing["origins"] += [n for n in grant["origins"] if n not in existing["origins"]]
+            else:
+                raise ValueError("Conflicting grants for one approver")
+    else:
+        key_id = revoke or (rotate or extend or allow)[0]
+        grant = next((g for g in doc["approvers"] if g["key_id"] == key_id), None)
+        if not grant:
+            raise ValueError("Unknown approver")
+        if allow:
+            origin = dict(name=allow[1], public_key=allow[2])
+            if origin not in doc["origins"]:
+                doc["origins"].append(origin)
+            grant["origins"].append(origin["name"])
+        elif extend:
+            days = int(extend[1])
+            expiry = int(time.time()) + 86400 * days
+            if not 1 <= days <= 30 or expiry <= grant["expires"]:
+                raise ValueError("Choose a later deadline within 30 days")
+            grant["expires"] = expiry
+        elif revoke:
+            doc["approvers"].remove(grant)
+        else:
+            if grant["public_key"] == rotate[1]:
+                raise ValueError("Choose a different key")
+            grant["public_key"] = rotate[1]
+    access_bytes(doc)
+    return doc
+
+
+def access_command(args):
+    if not args.draft and any(
+        x is not None for x in (args.origin, args.days, args.public_key, args.revision, args.scope)
+    ):
+        raise ValueError("Origin, scope, days, revision, and public key flags require --draft")
+    if args.amend:
+        if args.apply or not (
+            args.add or args.revoke or args.rotate or args.extend or args.allow_origin or args.drop_origin
+        ):
+            raise ValueError("Choose one access change. Save and verify the new plan before applying.")
+        if not args.amend.is_file() or args.amend.stat().st_size > 131072:
+            raise ValueError("Expected an exported policy")
+        return amend_access(
+            args.amend, args.add, args.revoke, args.rotate, args.extend, args.allow_origin, args.drop_origin
+        )
+    if args.add or args.revoke or args.rotate or args.extend or args.allow_origin or args.drop_origin:
+        raise ValueError("Use --amend with an existing policy")
+    if args.draft:
+        if args.revision is None:
+            args.revision = 1
+        if args.scope is None:
+            args.scope = "id-only"
+        return draft_access(args)
+    if args.verify:
+        if args.apply:
+            raise ValueError("Verification is read-only")
+        return verify_endpoint(access_plan(args.verify))
+    if args.status:
+        if args.apply:
+            raise ValueError("Status is read-only")
+        return manage_access("access-status")
+    doc = access_plan(args.plan)
+    summary = policy_summary(doc)
+    if not args.apply:
+        return summary
+    print(json.dumps({k: v for k, v in summary.items() if k != "comparison"}, indent=2))
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("Confirm in Terminal")
+    print(
+        "This replaces all approvers and request origins, disables legacy approvals, and cancels pending requests."
+    )
+    print("Check the full fingerprint on an independent device. The short code alone cannot authenticate it.")
+    if input("Enter the matching plan code from the other device: ").strip().upper() != summary["comparison"]:
+        raise ValueError("Comparison failed")
+    result = manage_access("access-apply", access_bytes(doc))
+    if result.get("policy") != doc or result.get("machine_id") != doc["machine_id"]:
+        raise ValueError("Policy unconfirmed. Check access status before trying again")
+    return dict(applied=True, **summary)
+
+
+def probe_mcp(command, target, timeout=70, request=False):
+    import select, signal
+
+    if request:
+        confirm("Request /usr/bin/id -u once on " + target + "? Review it yourself on the approving Mac.")
+    child = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        bufsize=0,
+    )
+    buf = bytearray()
+
+    def rpc(method, params, number):
+        msg = dict(jsonrpc="2.0", method=method, params=params)
+        if number:
+            msg["id"] = number
+        child.stdin.write(json.dumps(msg).encode() + b"\n")
+        if not number:
+            return
+        limit = time.monotonic() + timeout
+        while time.monotonic() < limit:
+            if b"\n" not in buf:
+                if not select.select([child.stdout], [], [], max(0, limit - time.monotonic()))[0]:
+                    break
+                data = os.read(child.stdout.fileno(), 65536)
+                if not data or len(buf) + len(data) > 4194304:
+                    raise ValueError("Disconnected or oversized MCP response")
+                buf.extend(data)
+                continue
+            line, _, rest = buf.partition(b"\n")
+            buf[:] = rest
+            reply = json.loads(line)
+            if reply.get("id") == number:
+                if "error" in reply or reply["result"].get("isError"):
+                    raise ValueError("MCP rejected " + method)
+                return reply["result"]
+        raise ValueError("MCP response timed out")
+
+    def call(name, arguments, n):
+        return rpc("tools/call", dict(name=name, arguments=arguments), n)["structuredContent"]
+
+    state = dict(
+        target=target, transport=False, tools_verified=False, enrollment="unknown", execution_requested=False
+    )
+    try:
+        rpc(
+            "initialize",
+            dict(
+                protocolVersion="2025-11-25",
+                capabilities={},
+                clientInfo=dict(name="sudo-relay-doctor", version=VERSION),
+            ),
+            1,
+        )
+        rpc("notifications/initialized", {}, None)
+        state["transport"] = True
+        names = {tool["name"] for tool in rpc("tools/list", {}, 2)["tools"]}
+        if not {"request_execution", "execution_status", "cancel_execution"} <= names:
+            raise ValueError("Missing relay tools")
+        state["tools_verified"] = True
+        if "destination_info" not in names:
+            raise ValueError("Backend cannot report enrollment")
+        info = call("destination_info", {}, 3)
+        if info["machine_id"] != target:
+            raise ValueError("Wrong destination UUID")
+        state["destination"] = info
+        deadline = info.get("authorized_until")
+        if deadline is not None and deadline <= time.time():
+            raise ValueError("Destination expired")
+        if not any(k.get("active") for k in info["keys"].values()):
+            raise ValueError("No active approving key")
+        wrapped = len(command) > 5 and command[1] == "proxy"
+        if info.get("revision") is not None:
+            if not wrapped:
+                raise ValueError("This destination requires a signed request origin")
+            public = origin_key(command[0], "public", command[2])
+            if dict(name=command[3], public_key=public) not in info["origins"]:
+                raise ValueError("Origin name or public key does not match the destination")
+            if not any(k["active"] and command[3] in k["origins"] for k in info["keys"].values()):
+                raise ValueError("No active approver for this origin")
+            state["origin_verified"] = True
+        elif wrapped:
+            raise ValueError("The destination has no origin policy")
+        if OS == "Darwin":
+            path = MAC / target
+            if not path.exists():
+                path = MAC / "mac-console"
+            protected(path / "enrollment.json")
+            e = json.loads((path / "enrollment.json").read_bytes())
+            key = info["keys"].get(e["signing_key_id"], {})
+            if (
+                e["machine_id"] != target
+                or not key.get("active")
+                or (wrapped and command[3] not in key["origins"])
+                or hashlib.sha256(bytes.fromhex(e["signing_key"][12:])).hexdigest() != key.get("fingerprint")
+            ):
+                raise ValueError("Approver missing, expired, revoked, or changed")
+            state["enrollment"] = "matched"
+        else:
+            state["enrollment"] = "reported by destination"
+        if request:
+            state["execution_requested"] = True
+            spec = dict(
+                command=dict(kind="argv", argv=["/usr/bin/id", "-u"]), timeout_secs=5, output_needed=True
+            )
+            envelope = call("request_execution", {"spec": spec}, 4)["envelope"]
+            rid = identifier(envelope["id"])
+            state["request_id"] = rid
+            print("Request ID", rid, file=sys.stderr, flush=True)
+            if envelope["machine_id"] != target:
+                raise ValueError("Unexpected destination")
+            for n in range(5, 190):
+                result = call("execution_status", {"id": rid}, n)
+                if result["id"] != rid:
+                    raise ValueError("Wrong status reference")
+                if result["state"] not in ("pending", "running", "consumed"):
+                    state["state"] = result["state"]
+                    outcome = result.get("outcome") or {}
+                    state["exit_code"] = outcome.get("exit_code")
+                    state["shared_uid_zero"] = bool(
+                        result.get("output_shared") and outcome.get("stdout", "").strip() == "0"
+                    )
+                    break
+                time.sleep(2)
+            if (
+                not state.get("shared_uid_zero")
+                or state.get("exit_code") != 0
+                or state.get("state") != "complete"
+            ):
+                raise ValueError("Shared UID 0 and successful completion were not both verified")
+        state["ok"] = True
+    except (ValueError, KeyError, OSError, TypeError, AttributeError) as exc:
+        state.update(ok=False, diagnostic=str(exc))
+    finally:
+        child.stdin.close()
+        child.stdout.close()
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+    return state
+
+
+def default_signer():
+    return Path(__file__).absolute().with_name("sudo-relay-origin")
+
+
+def signer_info(path):
+    if path == default_signer() and path.is_symlink():
+        expected = Path(__file__).resolve().with_name("sudo-relay-origin")
+        if path.resolve(strict=True) != expected:
+            raise ValueError("Origin helper belongs to a different installation")
+        return expected.lstat()
+    return path.lstat()
+
+
+def origin_key(signer, action, key):
+    signer, key = Path(signer), Path(key)
+    if not signer.is_absolute() or not key.is_absolute():
+        raise ValueError("Use absolute signer and key paths")
+    st = signer_info(signer)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.getuid()) or st.st_mode & 0o022:
+        raise ValueError("Unsafe origin signer")
+    value = subprocess.check_output([signer, action, key], timeout=10, text=True).strip()
+    if not re.fullmatch("[a-f0-9]{64}", value):
+        raise ValueError("Unexpected origin public key")
+    return value
+
+
+def client_command(args):
+    removing = args.operation == "remove"
+    if OS == "Darwin" and removing:
+        path = MAC / args.target
+        if not path.exists():
+            local = MAC / "mac-console" / "enrollment.json"
+            if local.exists():
+                protected(local)
+                if json.loads(local.read_bytes())["machine_id"] == args.target:
+                    path = local.parent
+        cmd = [PYTHON, "-I", str(path / "mac_mcp.py"), str(path / "adapter.json")]
+    elif OS == "Darwin":
+        item = next((x for x in inventory(True) if x.get("target") == args.target and "mcp" in x), None)
+        if item is None:
+            raise ValueError("No healthy adapter for this target")
+        cmd = item["mcp"]
+    else:
+        if not args.route:
+            raise ValueError("Select a paired chat socket with --route")
+        item = chat_route(args.route, check=not removing)
+        cmd = [item["command"], *item["args"]]
+    if args.origin and not args.signer:
+        args.signer=default_signer()
+    if any([args.signer, args.key, args.origin]):
+        if not (
+            args.signer and args.key and args.origin and re.fullmatch("[A-Za-z0-9_-]{1,64}", args.origin)
+        ):
+            raise ValueError("Provide --key and --origin together. Use --signer only for a custom helper")
+        if not args.signer.is_absolute() or not args.key.is_absolute():
+            raise ValueError("Use absolute signer and origin key paths")
+        for file in [] if removing else [args.signer, args.key]:
+            meta = signer_info(file) if file == args.signer else file.lstat()
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid not in (0, os.getuid()) or meta.st_mode & 0o022:
+                raise ValueError("Unsafe signer or origin key")
+        if not removing and (args.key.stat().st_mode & 0o077 or args.key.stat().st_size != 32):
+            raise ValueError("Expected private origin key")
+        cmd = [str(args.signer), "proxy", str(args.key), args.origin, args.target, args.platform, *cmd]
+    return cmd
+
+
+def edit_client(before, fmt, name, entry, remove):
+    if not re.fullmatch("sudo-relay-[a-z0-9][a-z0-9-]{0,62}", name):
+        raise ValueError("Choose a lowercase route name")
+    key = "mcp_servers" if fmt == "codex" else "mcpServers"
+    if fmt == "codex":
+        try:
+            import tomllib
+        except ImportError:
+            raise ValueError("Use Python 3.11+ for Codex TOML editing") from None
+        old = tomllib.loads(before)
+    else:
+        old = json.loads(before or "{}", object_pairs_hook=unique_fields)
+    entries = old.setdefault(key, {})
+    if not isinstance(entries, dict):
+        raise ValueError("Unexpected MCP server configuration")
+    if name in entries and entries[name] != entry:
+        raise ValueError("Existing entry differs. Refusing to overwrite or delete it")
+    if (name in entries) != remove:
+        return before
+    if remove:
+        del entries[name]
+    else:
+        entries[name] = entry
+    if fmt != "codex":
+        return json.dumps(old, indent=2, ensure_ascii=False) + "\n"
+    block = (
+        "\n# Begin "
+        + name
+        + "\n[mcp_servers."
+        + name
+        + "]\n"
+        + "".join(k + " = " + json.dumps(v, ensure_ascii=False) + "\n" for k, v in entry.items())
+        + "# End "
+        + name
+        + "\n"
+    )
+    if remove and before.count(block) != 1:
+        raise ValueError("Only unchanged CLI-managed TOML blocks can be removed")
+    after = before.replace(block, "", 1) if remove else before + block
+    check = tomllib.loads(after)
+    check.setdefault(key, {})
+    if check != old:
+        raise ValueError("Unrelated TOML settings would change")
+    return after
+
+
+def write_client(path, before, after):
+    import fcntl
+
+    parent = path.parent.lstat()
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or parent.st_mode & 0o022:
+        raise ValueError("Choose a private configuration directory")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as current:
+        fcntl.flock(current, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        info = os.fstat(current.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o022
+            or current.read() != before
+        ):
+            raise ValueError("Unsafe or changed client configuration")
+        backup = path.with_name(path.name + ".before-relay-" + uuid.uuid4().hex[:12])
+        with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            out.write(before)
+            out.flush()
+            os.fsync(out.fileno())
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            out.write(after)
+            out.flush()
+            os.fsync(out.fileno())
+        staged = Path(out.name)
+        try:
+            if not os.path.samestat(info, path.lstat()) or path.read_bytes() != before:
+                raise ValueError("Config changed during update")
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
+    return str(backup)
+
+
+def client(args):
+    cmd = client_command(args)
+    if args.operation == "probe":
+        if args.apply:
+            raise ValueError("Use --request-id-check only for a human-approved execution")
+        return probe_mcp(cmd, args.target, request=args.request_id_check)
+    if args.request_id_check or not args.name:
+        raise ValueError("Provide --name for add or remove")
+    path = args.file or Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "config.toml"
+    if args.format == "json" and not args.file:
+        raise ValueError("Provide --file for a JSON client")
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 4194304:
+        raise ValueError("Expected a regular client config file")
+    before = path.read_bytes()
+    name = "sudo-relay-" + args.name
+    entry = dict(command=cmd[0], args=cmd[1:])
+    if args.format == "codex":
+        entry["startup_timeout_sec"] = 75
+    after = edit_client(before.decode(), args.format, name, entry, args.operation == "remove").encode()
+    result = dict(
+        file=str(path),
+        name=name,
+        operation=args.operation,
+        entry=entry,
+        changed=False,
+        change_needed=before != after,
+    )
+    if args.apply and after != before:
+        if args.operation == "add":
+            checks = probe_mcp(cmd, args.target)
+            if not checks["ok"]:
+                return checks
+        result.update(
+            backup=write_client(path, before, after),
+            changed=True,
+            reload="Refresh this server in the client or restart the client if it has no refresh action.",
+        )
+    return result
 
 
 def dispatch(args):
     action = args.action
+    if action == "origin":
+        return dict(public_key=origin_key(args.signer, args.operation, args.key))
+    if action == "client":
+        return client(args)
+    if action == "access":
+        return access_command(args)
+    if action == "boot":
+        return boot(args.operation, args.apply)
+    if action == "pairing-code":
+        return pairing_code(args.target)
+    if action == "renew":
+        return renewal(args.days, args.apply)
+    if action == "config":
+        if args.export:
+            if args.installed:
+                raise ValueError("Use --installed with --check")
+            return config_routes()
+        return config_check(args.check, args.installed)
     if action in ("status", "doctor"):
         items = list(inventory(action == "doctor"))
-        ok = bool(items) and all(i["state"] in ("configured", "helper installed", "socket present") for i in items)
-        return dict(ok=ok, platform=OS, version=VERSION, routes=items,
-                    note="Local checks only. Pairing and connectivity are unverified." if items else
-                    "No local relay configuration found. See sudo-relay setup --help")
+        ok = bool(items) and all(
+            i["state"] in ("configured", "helper installed", "socket present") for i in items
+        )
+        return dict(
+            ok=ok,
+            platform=OS,
+            version=VERSION,
+            routes=items,
+            note="Local checks only. Pairing and connectivity are unverified."
+            if items
+            else "No local relay configuration found. See sudo-relay setup --help",
+        )
     if action == "setup":
         if not args.source and (args.authorized_until or args.dsm_plan or args.physical_host):
             raise ValueError("Destination options require --source")
@@ -260,17 +1277,28 @@ def dispatch(args):
     if action == "upgrade" or (action == "uninstall" and args.cli):
         verb = "upgrade" if action == "upgrade" else "uninstall"
         if "Cellar" in Path(__file__).resolve().parts:
-            return plan("CLI only. Services and pairings stay in place.", "brew", verb, "brandonscript/tap/sudo-relay")
+            return plan(
+                "CLI only. Services and pairings stay in place.", "brew", verb, "brandonscript/tap/sudo-relay"
+            )
         private = "--private " if Path(__file__).resolve().parent.parent.name == ".sudo-relay-cli" else ""
-        return dict(note="From the reviewed release directory, run sh install.sh " + private + "--" + verb +
-                    ". Services and pairings stay in place.")
+        return dict(
+            note="From the reviewed release directory, run sh install.sh "
+            + private
+            + "--"
+            + verb
+            + ". Services and pairings stay in place."
+        )
     if action == "uninstall" and args.target:
         if OS != "Darwin":
             raise ValueError("Remove Mac targets on the approving Mac")
         helper = MAC / args.target / "mac_setup.py"
         protected(helper)
-        return admin("Removes this Mac target only. Revoke on the destination separately.",
-                     helper, "remove", args.target)
+        return admin(
+            "Removes this Mac target only. Revoke on the destination separately.",
+            helper,
+            "remove",
+            args.target,
+        )
     if OS != "Linux":
         raise ValueError("Run this on the Linux destination as the sponsoring account")
     protected(ADMIN)
@@ -278,8 +1306,12 @@ def dispatch(args):
         if not re.fullmatch("p256-sha256:04[0-9a-f]{128}", args.public_key):
             raise ValueError("Expected an uncompressed P-256 public key")
         digest = hashlib.sha256(bytes.fromhex(args.public_key.split(":")[1])).hexdigest()
-        return admin("Compare approval key SHA-256 " + digest + " with the approving Mac before pairing.",
-                     ADMIN, "pair", args.public_key)
+        return admin(
+            "Compare approval key SHA-256 " + digest + " with the approving Mac before pairing.",
+            ADMIN,
+            "pair",
+            args.public_key,
+        )
     if action == "unpair":
         return admin("Revokes approval and cancels pending requests.", ADMIN, "revoke")
     return admin("Deletes destination state and audit history. Preserve the audit first.", ADMIN, "remove")
@@ -293,25 +1325,112 @@ class Parser(argparse.ArgumentParser):
 def main():
     raw = sys.argv[1:]
     machine = "--json" in raw
-    parser = Parser(allow_abbrev=False, description=__doc__, epilog="Add --json for structured output. Administrator steps only print a plan.")
+    parser = Parser(
+        allow_abbrev=False,
+        description=__doc__,
+        epilog="Add --json for structured output. Protected status and administrative changes require administrator authentication.",
+    )
     parser.add_argument("--version", action="version", version=VERSION)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name, text in (("status", "List local configuration"), ("doctor", "Check local services and routes"),
-                       ("unpair", "Plan Linux key revocation"), ("upgrade", "Show CLI upgrade steps")):
+    for name, text in (
+        ("status", "List local configuration"),
+        ("doctor", "Check local services and routes"),
+        ("unpair", "Plan Linux key revocation"),
+        ("upgrade", "Show CLI upgrade steps"),
+    ):
         commands.add_parser(name, help=text)
     commands.add_parser("pair", help="Plan Linux pairing").add_argument("public_key")
-    prepare = commands.add_parser("setup", allow_abbrev=False, help="Generate Mac keys, show Mac MCP config, or plan Linux installation")
+    origin = commands.add_parser("origin", allow_abbrev=False, help="Create or inspect a chat host key")
+    origin.add_argument("operation", choices=["generate", "public"])
+    origin.add_argument("--signer", type=Path, default=default_signer())
+    origin.add_argument("--key", type=Path, required=True)
+    ac = commands.add_parser("access", allow_abbrev=False, help="Inspect or replace destination grants")
+    ag = ac.add_mutually_exclusive_group(required=True)
+    ag.add_argument("--amend", type=Path, help="Draft the next revision from an exported access status")
+    edit = ac.add_mutually_exclusive_group()
+    edit.add_argument("--add", type=Path, metavar="DRAFT")
+    edit.add_argument("--extend", nargs=2, metavar=("KEY_ID", "DAYS"))
+    edit.add_argument("--allow-origin", nargs=3, metavar=("KEY_ID", "ORIGIN", "PUBLIC_KEY"))
+    edit.add_argument(
+        "--drop-origin", metavar="ORIGIN", help="Remove this origin and any grants left with no origin"
+    )
+    edit.add_argument("--revoke", metavar="KEY_ID")
+    edit.add_argument("--rotate", nargs=2, metavar=("KEY_ID", "NEW_PUBLIC_KEY"))
+    ag.add_argument("--plan", type=Path)
+    ag.add_argument("--verify", type=Path, help="Check this Mac’s enrolled approval key against a plan")
+    ag.add_argument(
+        "--draft",
+        type=identifier,
+        metavar="UUID",
+        help="Create a destination policy from an installed approving endpoint",
+    )
+    ac.add_argument("--origin")
+    ac.add_argument("--public-key", help="Origin verification key, 64 hexadecimal characters")
+    ac.add_argument("--days", type=int)
+    ac.add_argument("--revision", type=int)
+    ac.add_argument("--scope", choices=["id-only", "approved-argv-v1"])
+    ag.add_argument(
+        "--status", action="store_true", help="Read protected destination grants as administrator"
+    )
+    ac.add_argument("--apply", action="store_true")
+    bt = commands.add_parser("boot", allow_abbrev=False, help="Inspect or manage Mac startup jobs")
+    bt.add_argument("operation", choices=["status", "enable", "disable"])
+    bt.add_argument("--apply", action="store_true")
+    cl = commands.add_parser(
+        "client", allow_abbrev=False, help="Probe a relay or manage one chat configuration entry"
+    )
+    cl.add_argument("operation", choices=["probe", "add", "remove"])
+    cl.add_argument("--target", type=identifier, required=True)
+    cl.add_argument("--route")
+    cl.add_argument("--name")
+    cl.add_argument("--format", choices=["codex", "json"], default="codex")
+    cl.add_argument("--file", type=Path)
+    cl.add_argument("--origin")
+    cl.add_argument("--key", type=Path)
+    cl.add_argument("--signer", type=Path)
+    cl.add_argument("--platform", choices=["linux", "mac"], default="linux")
+    cl.add_argument("--apply", action="store_true")
+    cl.add_argument("--request-id-check", action="store_true", help="Ask for one /usr/bin/id -u review")
+    code = commands.add_parser(
+        "pairing-code", allow_abbrev=False, help="Compare an existing Mac pairing on both ends"
+    )
+    code.add_argument("--target", type=identifier, metavar="UUID", help="Omit on the destination Mac")
+    renew = commands.add_parser("renew", allow_abbrev=False, help="Extend an existing destination deadline")
+    renew.add_argument("--days", required=True, type=int)
+    renew.add_argument(
+        "--apply", action="store_true", help="Confirm in Terminal and authenticate as administrator"
+    )
+    config = commands.add_parser("config", allow_abbrev=False, help="Export or check route intent")
+    choices = config.add_mutually_exclusive_group(required=True)
+    choices.add_argument("--export", action="store_true")
+    choices.add_argument("--check", type=Path)
+    config.add_argument("--installed", action="store_true", help="Compare to this Mac's installed pairings")
+    prepare = commands.add_parser(
+        "setup", allow_abbrev=False, help="Generate Mac keys, show Mac MCP config, or plan Linux installation"
+    )
     mode = prepare.add_mutually_exclusive_group(required=True)
     mode.add_argument("--route", help="Print MCP configuration for an existing Linux chat socket")
-    mode.add_argument("--channel", type=Path, metavar="DIRECTORY", help="Plan Linux transport from agent.pub and review.pub")
+    mode.add_argument(
+        "--channel", type=Path, metavar="DIRECTORY", help="Plan Linux transport from agent.pub and review.pub"
+    )
     mode.add_argument("--keys", type=Path, metavar="PARENT", help="Create two new private Mac transport keys")
-    mode.add_argument("--target", type=identifier, metavar="UUID", help="Print installed Mac MCP configuration")
+    mode.add_argument(
+        "--target", type=identifier, metavar="UUID", help="Print installed Mac MCP configuration"
+    )
     mode.add_argument("--source", type=Path, help="Built, reviewed Linux checkout")
     host = prepare.add_mutually_exclusive_group()
+    host.add_argument(
+        "--remote-mac",
+        type=Path,
+        metavar="PLAN",
+        help="Plan separate Mac destination and approving Mac kits with --source",
+    )
     host.add_argument("--physical-host", action="store_true")
     host.add_argument("--dsm-plan", type=Path)
     prepare.add_argument("--authorized-until", metavar="YYYY-MM-DDTHH:MM:SSZ")
-    remove = commands.add_parser("uninstall", allow_abbrev=False, help="Plan removal").add_mutually_exclusive_group(required=True)
+    remove = commands.add_parser(
+        "uninstall", allow_abbrev=False, help="Plan removal"
+    ).add_mutually_exclusive_group(required=True)
     remove.add_argument("--cli", action="store_true")
     remove.add_argument("--target", type=identifier, metavar="UUID")
     remove.add_argument("--destination", action="store_true")
@@ -319,13 +1438,26 @@ def main():
         args = parser.parse_args([a for a in raw if a != "--json"])
         if os.geteuid() == 0:
             raise ValueError("Run sudo-relay as your ordinary account")
+        if machine and (
+            (args.action in ("renew", "access", "boot") and args.apply)
+            or getattr(args, "request_id_check", False)
+        ):
+            raise ValueError("Use an interactive terminal without --json")
         result = dispatch(args)
-    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+    except (
+        ValueError,
+        OSError,
+        subprocess.SubprocessError,
+        KeyError,
+        TypeError,
+        EOFError,
+        RecursionError,
+    ) as exc:
         result = dict(ok=False, error=str(exc))
     if not machine and "fingerprints" in result:
         for role, fingerprint in result["fingerprints"].items():
             print(role, fingerprint)
-    if machine:
+    if machine or "version" in result and "platform" not in result:
         print(json.dumps(result, indent=2))
     elif "error" in result:
         print("sudo-relay:", ascii(result["error"]), file=sys.stderr)
@@ -335,11 +1467,27 @@ def main():
         print(result["directory"], result["note"], sep="\n")
     elif set(result) == {"note"}:
         print(result["note"])
+    elif "note" in result and "routes" not in result:
+        print(result["note"])
+        if result.get("helper_installed") is False:
+            print("Install the renewal helper first.")
+        if "comparison_code" in result:
+            print(json.dumps(result["device"]), result["comparison_code"])
+        if "count" in result:
+            print(result["count"], "routes checked")
     elif "routes" in result:
         print(result["platform"], VERSION)
         for item in result["routes"]:
             label = item.get("device", item.get("route", item.get("role", "target")))
             print(" •", json.dumps(label, ensure_ascii=True), "—", item["state"], item.get("target", ""))
+            if "profile_state" in item:
+                print(
+                    "   Signing profile",
+                    item["profile_state"],
+                    time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(item["profile_expires"]))
+                    if "profile_expires" in item
+                    else "",
+                )
             if "expires_unix" in item:
                 print("   Expires", time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(item["expires_unix"])))
             for key, value in item.items():

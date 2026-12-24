@@ -316,6 +316,9 @@ pub(crate) fn prepare(input: &[u8], machine: &str, now: u64) -> Result<Vec<u8>> 
     );
     let pending: Pending = serde_json::from_slice(input)?;
     let env = pending.envelope;
+    if let Some(origin) = &env.origin {
+        crate::broker::validate_key_id(origin)?;
+    }
     ensure!(
         !env.id.is_empty()
             && env.id.len() <= 128

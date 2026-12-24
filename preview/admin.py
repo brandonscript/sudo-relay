@@ -179,6 +179,11 @@ def main_locked() -> None:
     args=sys.argv[1:]
     if args==['install']:install(sponsor,Path(__file__).resolve().parent.parent);return
     enrollment=paths.configuration/'enrollment.json'
+    if args in (['access-status'],['access-apply']):
+        data=sys.stdin.buffer.read(65537) if args[0]=='access-apply' else b''
+        result=run([str(LIB/'sudo-relay-preview'),args[0],str(enrollment)],input=data)
+        sys.stdout.buffer.write(result.stdout)
+        return
     if args and args[0] in ('pair','revoke'):
         if args[0]=='pair' and len(args)==2:result=run([str(LIB/'sudo-relay-preview'),'pair',str(enrollment),args[1]])
         elif args==['revoke']:result=run([str(LIB/'sudo-relay-preview'),'revoke',str(enrollment)])

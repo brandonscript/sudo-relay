@@ -133,7 +133,17 @@ pub fn serve_receipts_losing_ack(config: Config, development: bool) -> Result<()
 /// Lab adapter only; never selected by a client request or production configuration.
 #[cfg(feature = "integrated-sudo-lab")]
 pub trait SudoLabExecutor: Send + Sync {
+    fn destination_deadline(&self) -> Option<u64> {
+        None
+    }
+    fn authorize(&self, _uid: u32, _request: &Request) -> Result<()> {
+        Ok(())
+    }
     fn check(&self, spec: &crate::protocol::Spec) -> Result<()>;
+    // Per-approval policy checks run without holding the broker lock.
+    fn preflight(&self, _job: &crate::broker::Job) -> Result<()> {
+        Ok(())
+    }
     fn execute(&self, job: crate::broker::Job) -> execution::Outcome;
 }
 /// Explicit lab opt-in, never enabled by production configuration or an MCP request.
@@ -202,8 +212,14 @@ impl Dispatch {
             return broker.handle_receipt_current(request, uid);
         }
         #[cfg(feature = "integrated-sudo-lab")]
-        if let (Self::SudoLab(executor), Request::RequestExecution { spec }) = (self, &request) {
-            executor.check(spec)?;
+        if let Self::SudoLab(executor) = self {
+            executor.authorize(uid, &request)?;
+            if let Request::RequestExecution { spec } | Request::OriginExecution { spec, .. } =
+                &request
+            {
+                executor.check(spec)?;
+            }
+            return broker.handle_with_deadline(request, uid, executor.destination_deadline());
         }
         broker.handle_current(request, uid)
     }
@@ -320,6 +336,17 @@ fn serve_mode(config: Config, development: bool, dispatch: Dispatch) -> Result<(
             let executor = dispatch.clone();
             thread::spawn(move || {
                 let id = job.envelope.id.clone();
+                #[cfg(feature = "integrated-sudo-lab")]
+                if let Dispatch::SudoLab(adapter) = &executor {
+                    if let Err(reason) = adapter.preflight(&job) {
+                        if let Ok(mut broker) = state.lock() {
+                            if let Err(e) = broker.finish(&id, execution::Outcome::error(reason)) {
+                                eprintln!("could not record policy refusal: {e}");
+                            }
+                        }
+                        return;
+                    }
+                }
                 let details = state
                     .lock()
                     .map_err(|_| anyhow::anyhow!("broker state poisoned"))

@@ -10,7 +10,12 @@ jobs:
         os: [ubuntu-latest, macos-26-intel]
     steps:
       - uses: actions/checkout@v4
-      - run: python3 packaging/test_cli.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --bin broker --bin mcp-server --bin sudo-relay-origin
+      - run: SR_TEST_ORIGIN=1 SUDO_RELAY_MAC_BIN="$PWD/target/debug" python3 -B -m unittest discover -s packaging -v
       - run: python3 packaging/release.py release-review
       - run: ruby -c release-review/Formula/sudo-relay.rb
       - name: Verify archive and standalone installer

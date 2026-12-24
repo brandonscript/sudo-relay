@@ -47,7 +47,7 @@ export async function run(mode: 'boundary' | 'full' | InlineCheck): Promise<void
     const requestTool = (tools['tools'] as {name:string; description:string}[]).find(t => t.name === 'request_execution');
     assert.match(requestTool?.description ?? '', /Only the human may approve/);
     const names = (tools['tools'] as { name: string }[]).map(t => t.name).sort();
-    assert.deepEqual(names, ['cancel_execution', 'execution_status', 'request_execution']);
+    assert.deepEqual(names, ['cancel_execution', 'destination_info', 'execution_status', 'request_execution']);
     const resource = await rpc('resources/read', { uri: 'ui://sudo-relay/approval.html' });
     assert.ok(JSON.stringify(resource).includes('Approve once'));
     const requested = await rpc('tools/call', { name: 'request_execution', arguments: { spec: { command: { kind: 'argv', argv: ['/usr/bin/printf', 'hello signed world'] }, env: {}, reason: 'Safe integration', timeout_secs: 1 } } });

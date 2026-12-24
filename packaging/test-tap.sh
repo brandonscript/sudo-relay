@@ -9,9 +9,6 @@ if [ -e "$prefix/bin/sudo-relay" ] || [ -L "$prefix/bin/sudo-relay" ] || [ -e "$
     echo "An existing installation must be left alone" >&2
     exit 1
 fi
-if [ "$(uname -s)" = Linux ]; then
-    test -x "$(brew --prefix python@3.14)/bin/python3.14" || { echo "Install python@3.14 first" >&2; exit 1; }
-fi
 work=$(mktemp -d)
 export XDG_CONFIG_HOME="$work/config"
 tap="relaytest/local$$"
@@ -47,6 +44,9 @@ if brew help trust >/dev/null 2>&1; then brew trust --formula "$formula"; fi
 installing=yes
 brew install --formula --build-from-source "$formula"
 "$prefix/bin/sudo-relay" --version
+"$prefix/bin/sudo-relay" origin generate --key "$work/ci.key" --json > "$work/generated"
+"$prefix/bin/sudo-relay" origin public --key "$work/ci.key" --json > "$work/read"
+cmp "$work/generated" "$work/read"
 "$prefix/bin/sudo-relay" setup --help | grep -q -- "--source"
 brew uninstall --formula "$formula"
 installing=no

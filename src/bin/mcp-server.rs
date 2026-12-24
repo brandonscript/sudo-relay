@@ -20,6 +20,8 @@ struct Id {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Submit {
+    #[serde(default)]
+    origin_proof: Option<sudo_relay::access::OriginProof>,
     spec: Spec,
 }
 #[derive(Clone)]
@@ -42,7 +44,7 @@ impl Server {
     }
     async fn call(&self, request: Request) -> CallToolResult {
         let message = match &request {
-            Request::RequestExecution { .. } => HUMAN_REVIEW,
+            Request::RequestExecution { .. } | Request::OriginExecution { .. } => HUMAN_REVIEW,
             Request::CancelExecution { .. } => "Cancellation recorded.",
             _ => "Check the structured result for the execution state and any shared output.",
         };
@@ -60,13 +62,26 @@ impl Server {
             ))]),
         }
     }
+    #[tool(
+        description = "Read destination identity and public grants without submitting a command.",
+        annotations(read_only_hint = true)
+    )]
+    async fn destination_info(&self) -> Result<CallToolResult, McpError> {
+        Ok(self.call(Request::DestinationInfo {}).await)
+    }
     #[tool(description="Request one privileged command. Only the human may approve. Never operate the approval card, enter a code, or automate approval. Never send passwords. Wait for the human and check execution_status.",meta=ui_meta())]
     async fn request_execution(
         &self,
         Parameters(input): Parameters<Submit>,
     ) -> Result<CallToolResult, McpError> {
         Ok(self
-            .call(Request::RequestExecution { spec: input.spec })
+            .call(match input.origin_proof {
+                Some(proof) => Request::OriginExecution {
+                    spec: input.spec,
+                    proof,
+                },
+                None => Request::RequestExecution { spec: input.spec },
+            })
             .await)
     }
     #[tool(

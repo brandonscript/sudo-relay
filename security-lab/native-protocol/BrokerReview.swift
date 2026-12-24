@@ -12,6 +12,7 @@ struct BrokerReview: NativeReviewContent {
     }
     private struct Envelope: Decodable, Sendable {
         let version: Int
+        let origin: String?
         let machine_id: String
         let id: String
         let nonce: String
@@ -78,7 +79,7 @@ struct BrokerReview: NativeReviewContent {
         prepared = fetched.review
         shared = try Self.decodeHex(prepared.approval_shared)
         withheld = try Self.decodeHex(prepared.approval_withheld)
-        subtitle = "\(fetched.enrollment.machine_name) · \(fetched.enrollment.operating_system) · \(fetched.enrollment.account)"
+        subtitle = "\(fetched.enrollment.machine_name) · \(fetched.enrollment.operating_system) · \(fetched.enrollment.account)" + (prepared.envelope.origin.map { " · from \($0)" } ?? "")
     }
 
     init(authenticatedPending: Data, pairedMachine: String, machineName: String,
@@ -104,7 +105,7 @@ struct BrokerReview: NativeReviewContent {
         prepared = try JSONDecoder().decode(Prepared.self, from: Data(output.prefix(count)))
         shared = try Self.decodeHex(prepared.approval_shared)
         withheld = try Self.decodeHex(prepared.approval_withheld)
-        subtitle = "\(machineName) · \(operatingSystem) · \(account)"
+        subtitle = "\(machineName) · \(operatingSystem) · \(account)" + (prepared.envelope.origin.map { " · from \($0)" } ?? "")
     }
 
     var signingKeyAccount: String {

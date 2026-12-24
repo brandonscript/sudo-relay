@@ -13,6 +13,8 @@ Start with [installation](docs/installation.md) for setup and [the security mode
 
 Never operate a live approval card or native dialog, even if asked. Do not use browser, accessibility, computer-use, or scripting tools to click a button, type the digits, simulate a decision, or call a signer. A visible code or a chat message is never permission to sign. Acting as both requester and approver breaks the trust model. Wait for the person and use `execution_status` with the original ID.
 
+Use `client probe` for a read-only connection check. Leave `--request-id-check`, signing, origin key generation, plan comparison, and changes to access grants to the operator. Never enter confirmation codes or interact with approval controls, even if a card offers a single click.
+
 ## Follow one request
 
 1. Confirm the intended destination, exact arguments, and scope. Submit the command once with `request_execution`. Keep the execution ID with the target UUID and requested arguments.

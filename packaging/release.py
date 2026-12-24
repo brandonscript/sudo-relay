@@ -25,7 +25,17 @@ def build(out):
     (out / "install.sh.sha256").write_text(hashlib.sha256(standalone.read_bytes()).hexdigest() + "  install.sh\n")
     archive = out / (name + ".tar.gz")
     files = {"packaging/sudo-relay": cli, "install.sh": script, "LICENSE": (ROOT / "LICENSE").read_bytes(),
-             "README.md": (ROOT / "packaging/README.md").read_bytes()}
+             "README.md": (ROOT / "packaging/README.md").read_bytes().replace(b"../docs/", b"docs/"),
+             "docs/cli-coverage.md": (ROOT / "docs/cli-coverage.md").read_bytes(),
+             "docs/installation.md": (ROOT / "docs/installation.md").read_bytes()}
+    # Source guide links in the CLI-only archive point at the matching release.
+    base_url = f"https://github.com/brandonscript/sudo-relay/blob/v{version}/".encode()
+    files["docs/installation.md"] = files["docs/installation.md"].replace(
+        b"](../preview/", b"](" + base_url + b"preview/").replace(
+        b"](test-cases/", b"](" + base_url + b"docs/test-cases/")
+    for path in ("packaging/origin/Cargo.toml", "packaging/origin/Cargo.lock",
+                 "src/bin/sudo-relay-origin.rs", "src/origin_wire.rs"):
+        files[path] = (ROOT / path).read_bytes()
     with archive.open("xb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as zipped:
         with tarfile.open(fileobj=zipped, mode="w", format=tarfile.USTAR_FORMAT) as tar:
             for path, data in sorted(files.items()):
@@ -45,21 +55,18 @@ def build(out):
   sha256 "{digest}"
   license "MIT"
 
-  on_linux do
-    depends_on "python@3.14"
-  end
+  depends_on "rust" => :build
+  depends_on "python@3.14"
 
   def install
-    if OS.linux?
-      inreplace "packaging/sudo-relay", "#!/usr/bin/python3 -I", "#!#{{Formula["python@3.14"].opt_bin}}/python3.14 -I"
-    else
-      system "/usr/bin/python3", "-I", "-c", "import sys; sys.exit(sys.version_info < (3, 8))"
-    end
-    bin.install "packaging/sudo-relay"
+    inreplace "packaging/sudo-relay", "#!/usr/bin/python3 -I", "#!#{{Formula["python@3.14"].opt_bin}}/python3.14 -I"
+    system "cargo", "build", "--locked", "--release", "--manifest-path", "packaging/origin/Cargo.toml", "--target-dir", "target"
+    bin.install "packaging/sudo-relay", "target/release/sudo-relay-origin"
   end
 
   test do
     assert_equal version.to_s, shell_output("#{{bin}}/sudo-relay --version").strip
+    assert_match(/^[0-9a-f]{{64}}$/, shell_output("#{{bin}}/sudo-relay-origin generate test.key").strip)
     assert_match "--source", shell_output("#{{bin}}/sudo-relay setup --help")
   end
 end

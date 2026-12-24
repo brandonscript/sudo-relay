@@ -17,6 +17,7 @@ def matches_transport_key(derived: str,expected: str) -> bool:
 def validate(plan: dict) -> None:
     if type(plan.get('version')) is not int or plan.get('version')!=1:raise ValueError('invalid setup version')
     uuid.UUID(plan['machine_id'])
+    if not re.fullmatch(r'human|device-[A-Za-z0-9_-]{1,57}',plan.get('signing_key_id','human')):raise ValueError('Invalid approving key ID')
     for key in ('machine_name','operating_system','account','agent_account','review_account','lima_vm'):
         text=plan[key]
         if not isinstance(text,str) or not text or len(text)>100 or not text.isascii() or any(ord(c)<32 or ord(c)>126 for c in text):raise ValueError('invalid target label')
@@ -134,7 +135,7 @@ def install(app_source: Path,plan_path: Path,key_directory: Path) -> None:
         with socket.socket() as listener:listener.bind(('127.0.0.1',0));port=listener.getsockname()[1]
         enrollment={'version':1,'purpose':'linux-developer-preview-v1','approver_uid':uid,'machine_id':plan['machine_id'],
           'machine_name':plan['machine_name'],'operating_system':plan['operating_system'],'account':plan['account'],
-          'signing_key':plan['signing_key'],'signing_key_id':'human','port':port,'ssh_user':plan['review_account'],
+          'signing_key':plan['signing_key'],'signing_key_id':plan.get('signing_key_id','human'),'port':port,'ssh_user':plan['review_account'],
           'known_hosts':str(target/'known_hosts'),'identity':str(target/'review')}
         (target/'enrollment.json').write_text(json.dumps(enrollment,indent=2)+'\n');(target/'enrollment.json').chmod(0o644)
         ssh=['/usr/bin/ssh','-F','/dev/null','-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','HostKeyAlias=sudo-relay-linux',
