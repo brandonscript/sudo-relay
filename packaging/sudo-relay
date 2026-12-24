@@ -1,0 +1,355 @@
+#!/usr/bin/python3 -I
+# sudo-relay user CLI
+"""Inspect local routes and prepare explicit, human-reviewed setup steps."""
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+VERSION = "0.1.0-alpha.2"
+MAC = Path("/Library/Application Support/sudo-relay")
+ADMIN = Path("/usr/local/libexec/sudo-relay/admin.py")
+PYTHON = "/usr/bin/python3"
+OS = platform.system()
+DESTINATION_FILES = (
+    "preview/admin.py", "preview/approval.html", "preview/launcher.py",
+    "preview/channel.py", "preview/channel_setup.py", "preview/ssh_stdio.py",
+    "preview/install_context.py", "security-lab/integrated-sudo/launcher.py",
+    "target/release/mcp-server", "target/release/sudo-relay-preview",
+    "security-lab/sudo-prototype/target/release/approval-gate",
+    "security-lab/sudo-prototype/target/release/libsudo_relay_pam_prototype.so",
+)
+EXTENDED_FILES = ("preview/artifact_stage.py", "preview/traditional_policy.py")
+DSM_FILES = (
+    "preview/dsm/inspect-identities.py",
+    "preview/dsm_channel.py", "preview/dsm_setup.py", "preview/dsm_policy.py", "preview/dsm_runtime.py",
+    "security-lab/sudo-prototype/target/release/grant-sign",
+)
+
+
+def identifier(value):
+    if str(uuid.UUID(value)) != value:
+        raise ValueError("Expected a canonical target UUID")
+    return value
+
+
+def protected(path):
+    for part in (path, *path.parents):
+        info = part.lstat()
+        if info.st_uid or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+            raise ValueError("Unsafe ownership or permissions on " + str(part))
+    if not path.is_file():
+        raise ValueError("Expected a regular file at " + str(path))
+
+
+def service(*args):
+    return subprocess.run(args, timeout=5, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+def mac_target(path, check):
+    for name in ("adapter.json", "mac_mcp.py", "enrollment.json"):
+        protected(path / name)
+    data = json.loads((path / "enrollment.json").read_bytes())
+    target = identifier(data["machine_id"])
+    if data["approver_uid"] != os.getuid() or path.name not in (target, "mac-console"):
+        raise ValueError("Wrong target or approving account")
+    item = dict(target=target, device=data["machine_name"], state="configured")
+    if path.name == "mac-console":
+        protected(path / "policy.json")
+        policy = json.loads((path / "policy.json").read_bytes())
+        if (policy["config"]["machine_id"] != target or type(policy["authorized_until"]) is not int
+                or not 0 < policy["authorized_until"] <= 253402300799):
+            raise ValueError("Invalid local trial policy")
+        item["expires_unix"] = policy["authorized_until"]
+        if item["expires_unix"] <= time.time():
+            item["state"] = "expired"
+        if check:
+            for role in ("broker", "agent"):
+                item[role + "_loaded"] = service("/bin/launchctl", "print",
+                    "system/com.brandonscript.sudo-relay." + role)
+                if not item[role + "_loaded"] and item["state"] != "expired":
+                    item["state"] = "unloaded"
+    if item["state"] == "configured":
+        item["mcp"] = [PYTHON, "-I", str(path / "mac_mcp.py"), str(path / "adapter.json")]
+    return item
+
+
+def chat_route(alias):
+    if OS != "Linux" or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}", alias):
+        raise ValueError("Expected a Linux chat route alias")
+    bridge = Path.home() / ".local/lib/sudo-relay/mcp_bridge.py"
+    endpoint = Path("/run/user") / str(os.getuid()) / "sudo-relay/current" / alias
+    for path, kind in ((bridge, stat.S_ISREG), (endpoint, stat.S_ISSOCK)):
+        info = path.lstat()
+        if not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError("Missing or unsafe chat route")
+    if not os.access("/usr/bin/socat", os.X_OK):
+        raise ValueError("Install socat on the chat host")
+    return dict(command=PYTHON, args=["-I", str(bridge), "--relay-hop", "/usr/bin/socat",
+                                     "STDIO", "UNIX-CONNECT:" + str(endpoint)])
+
+
+def inventory(check):
+    if OS == "Darwin":
+        for path in sorted(MAC.iterdir()) if MAC.exists() else []:
+            if path.name == "mac-console" or re.fullmatch("[0-9a-f-]{36}", path.name):
+                try:
+                    yield mac_target(path, check)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+                    yield dict(target=path.name, state="unreadable or invalid")
+    elif OS == "Linux":
+        uid = os.getuid()
+        if ADMIN.exists():
+            protected(ADMIN)
+            item = dict(role="destination", sponsor_uid=uid, state="helper installed")
+            if check:
+                for role, prefix in (("broker", "sudo-relay-"), ("transport", "sudo-relay-ssh-")):
+                    item[role + "_active"] = service("/usr/bin/systemctl", "is-active", "--quiet",
+                                                    prefix + str(uid) + ".service")
+                    if not item[role + "_active"]:
+                        item["state"] = "inactive or inaccessible"
+            yield item
+        routes = Path("/run/user") / str(uid) / "sudo-relay/current"
+        if routes.is_dir():
+            for path in sorted(routes.iterdir()):
+                if stat.S_ISSOCK(path.lstat().st_mode):
+                    try:
+                        if check:
+                            chat_route(path.name)
+                        state = "socket present"
+                    except (ValueError, OSError):
+                        state = "check bridge, socat, and socket permissions"
+                    yield dict(role="chat", route=path.name, state=state)
+    else:
+        raise ValueError("Only macOS and Linux are supported")
+
+
+def plan(note, *args):
+    if any(not str(a).isprintable() for a in args):
+        raise ValueError("Control characters in plan")
+    return dict(mode="review", note=note, command=[str(a) for a in args])
+
+
+def admin(note, helper, *args):
+    return plan(note, "/usr/bin/sudo", PYTHON, "-IB", helper, *args)
+
+
+def public_key(text):
+    fields = str(text).split()
+    if len(fields) != 2 or fields[0] != "ssh-ed25519":
+        raise ValueError("Expected ssh-ed25519 public key")
+    raw = base64.b64decode(fields[1], validate=True)
+    if len(raw) != 51 or raw[:19] != bytes.fromhex("0000000b7373682d6564323535313900000020"):
+        raise ValueError("Invalid Ed25519 public key")
+    return "ssh-ed25519 " + base64.b64encode(raw).decode()
+
+
+def transport_keys(folder):
+    result = []
+    for role in ("agent", "review"):
+        path = folder / (role + ".pub")
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+            raise ValueError("Expected a small public key file")
+        fields = path.read_text().split()
+        result.append(public_key(" ".join(fields[:2])))
+    if result[0] == result[1]:
+        raise ValueError("Agent and review transport keys must differ")
+    return result
+
+
+def fingerprints(values):
+    return {name: "SHA256:" + base64.b64encode(hashlib.sha256(
+            base64.b64decode(key.split()[1])).digest()).decode().rstrip("=")
+            for name, key in zip(("agent", "review"), values)}
+
+
+def keys(parent):
+    if OS != "Darwin":
+        raise ValueError("Generate transport keys on the approving Mac")
+    folder = Path(tempfile.mkdtemp(prefix="sudo-relay-transport-", dir=parent.resolve(strict=True)))
+    for role in ("agent", "review"):
+        subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+                        "-f", str(folder / role)], check=True, timeout=30, stdin=subprocess.DEVNULL)
+    return dict(directory=str(folder), fingerprints=fingerprints(transport_keys(folder)), note="Keep private keys here. Transfer only agent.pub and review.pub.")
+
+
+def setup(args):
+    if args.route is not None:
+        return chat_route(args.route)
+    if args.keys:
+        return keys(args.keys)
+    if args.target:
+        if OS != "Darwin":
+            raise ValueError("Select the installed target on the approving Mac")
+        for item in inventory(True):
+            if item["target"] == args.target and "mcp" in item:
+                return dict(command=item["mcp"][0], args=item["mcp"][1:])
+        raise ValueError("Target unavailable. Run sudo-relay doctor")
+    if OS != "Linux":
+        raise ValueError("Run destination setup on Linux")
+    if args.channel:
+        protected(ADMIN)
+        public = transport_keys(args.channel)
+        result = admin("Compare both fingerprints by role with the Mac before configuring SSH.",
+                       ADMIN, "configure-channel", *public)
+        result["fingerprints"] = fingerprints(public)
+        return result
+    root = args.source.resolve(strict=True)
+    extended = any((root / name).exists() for name in EXTENDED_FILES)
+    if not extended and (args.physical_host or args.dsm_plan or args.authorized_until):
+        raise ValueError("This source supports VM installation only, without a destination deadline")
+    required = DESTINATION_FILES + (EXTENDED_FILES if extended else ())
+    for name in required + (DSM_FILES if args.dsm_plan else ()):
+        path = root / name
+        if not path.is_file() or path.is_symlink() or path.resolve() != path:
+            raise ValueError("Missing or linked " + name + ". See preview/README.md to build the destination")
+    if args.dsm_plan:
+        if not args.dsm_plan.is_file() or args.dsm_plan.is_symlink():
+            raise ValueError("DSM requires a reviewed plan file")
+        data = json.loads(args.dsm_plan.read_bytes())
+        if not isinstance(data, dict) or not isinstance(data.get("identity_manifest"), dict):
+            raise ValueError("Missing identity_manifest object")
+        manifest = data["identity_manifest"]
+        if manifest.get("sponsor_uid") != os.getuid() or manifest.get("probe_only") is not True:
+            raise ValueError("DSM manifest must match this sponsor")
+        agent = data.get("agent_transport_public_key")
+        review = data.get("review_transport_public_key")
+        if public_key(agent) == public_key(review):
+            raise ValueError("DSM plan needs separate public transport keys")
+        if not re.fullmatch("p256-sha256:04[0-9a-f]{128}", str(data.get("approval_public_key"))):
+            raise ValueError("Expected the public signing_key from the Mac")
+        operation = ["install-dsm", args.dsm_plan.resolve(strict=True)]
+    else:
+        operation = ["install"] + (["--physical-host"] if args.physical_host else [])
+    if args.authorized_until:
+        from datetime import datetime, timezone
+        date = datetime.strptime(args.authorized_until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        if date.strftime("%Y-%m-%dT%H:%M:%SZ") != args.authorized_until or date.timestamp() <= time.time():
+            raise ValueError("Choose a future UTC deadline")
+        operation.extend(["--authorized-until", args.authorized_until])
+    return admin("Review the checkout and binaries before installing. This changes services and policy."
+                 + ("" if args.authorized_until else " No authorization deadline selected."),
+                 root / "preview/admin.py", *operation)
+
+
+def dispatch(args):
+    action = args.action
+    if action in ("status", "doctor"):
+        items = list(inventory(action == "doctor"))
+        ok = bool(items) and all(i["state"] in ("configured", "helper installed", "socket present") for i in items)
+        return dict(ok=ok, platform=OS, version=VERSION, routes=items,
+                    note="Local checks only. Pairing and connectivity are unverified." if items else
+                    "No local relay configuration found. See sudo-relay setup --help")
+    if action == "setup":
+        if not args.source and (args.authorized_until or args.dsm_plan or args.physical_host):
+            raise ValueError("Destination options require --source")
+        return setup(args)
+    if action == "upgrade" or (action == "uninstall" and args.cli):
+        verb = "upgrade" if action == "upgrade" else "uninstall"
+        if "Cellar" in Path(__file__).resolve().parts:
+            return plan("CLI only. Services and pairings stay in place.", "brew", verb, "brandonscript/tap/sudo-relay")
+        private = "--private " if Path(__file__).resolve().parent.parent.name == ".sudo-relay-cli" else ""
+        return dict(note="From the reviewed release directory, run sh install.sh " + private + "--" + verb +
+                    ". Services and pairings stay in place.")
+    if action == "uninstall" and args.target:
+        if OS != "Darwin":
+            raise ValueError("Remove Mac targets on the approving Mac")
+        helper = MAC / args.target / "mac_setup.py"
+        protected(helper)
+        return admin("Removes this Mac target only. Revoke on the destination separately.",
+                     helper, "remove", args.target)
+    if OS != "Linux":
+        raise ValueError("Run this on the Linux destination as the sponsoring account")
+    protected(ADMIN)
+    if action == "pair":
+        if not re.fullmatch("p256-sha256:04[0-9a-f]{128}", args.public_key):
+            raise ValueError("Expected an uncompressed P-256 public key")
+        digest = hashlib.sha256(bytes.fromhex(args.public_key.split(":")[1])).hexdigest()
+        return admin("Compare approval key SHA-256 " + digest + " with the approving Mac before pairing.",
+                     ADMIN, "pair", args.public_key)
+    if action == "unpair":
+        return admin("Revokes approval and cancels pending requests.", ADMIN, "revoke")
+    return admin("Deletes destination state and audit history. Preserve the audit first.", ADMIN, "remove")
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def main():
+    raw = sys.argv[1:]
+    machine = "--json" in raw
+    parser = Parser(allow_abbrev=False, description=__doc__, epilog="Add --json for structured output. Administrator steps only print a plan.")
+    parser.add_argument("--version", action="version", version=VERSION)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name, text in (("status", "List local configuration"), ("doctor", "Check local services and routes"),
+                       ("unpair", "Plan Linux key revocation"), ("upgrade", "Show CLI upgrade steps")):
+        commands.add_parser(name, help=text)
+    commands.add_parser("pair", help="Plan Linux pairing").add_argument("public_key")
+    prepare = commands.add_parser("setup", allow_abbrev=False, help="Generate Mac keys, show Mac MCP config, or plan Linux installation")
+    mode = prepare.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--route", help="Print MCP configuration for an existing Linux chat socket")
+    mode.add_argument("--channel", type=Path, metavar="DIRECTORY", help="Plan Linux transport from agent.pub and review.pub")
+    mode.add_argument("--keys", type=Path, metavar="PARENT", help="Create two new private Mac transport keys")
+    mode.add_argument("--target", type=identifier, metavar="UUID", help="Print installed Mac MCP configuration")
+    mode.add_argument("--source", type=Path, help="Built, reviewed Linux checkout")
+    host = prepare.add_mutually_exclusive_group()
+    host.add_argument("--physical-host", action="store_true")
+    host.add_argument("--dsm-plan", type=Path)
+    prepare.add_argument("--authorized-until", metavar="YYYY-MM-DDTHH:MM:SSZ")
+    remove = commands.add_parser("uninstall", allow_abbrev=False, help="Plan removal").add_mutually_exclusive_group(required=True)
+    remove.add_argument("--cli", action="store_true")
+    remove.add_argument("--target", type=identifier, metavar="UUID")
+    remove.add_argument("--destination", action="store_true")
+    try:
+        args = parser.parse_args([a for a in raw if a != "--json"])
+        if os.geteuid() == 0:
+            raise ValueError("Run sudo-relay as your ordinary account")
+        result = dispatch(args)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        result = dict(ok=False, error=str(exc))
+    if not machine and "fingerprints" in result:
+        for role, fingerprint in result["fingerprints"].items():
+            print(role, fingerprint)
+    if machine:
+        print(json.dumps(result, indent=2))
+    elif "error" in result:
+        print("sudo-relay:", ascii(result["error"]), file=sys.stderr)
+    elif "mode" in result:
+        print(result["note"], "Review only. Nothing ran.", shlex.join(result["command"]), sep="\n")
+    elif "directory" in result:
+        print(result["directory"], result["note"], sep="\n")
+    elif set(result) == {"note"}:
+        print(result["note"])
+    elif "routes" in result:
+        print(result["platform"], VERSION)
+        for item in result["routes"]:
+            label = item.get("device", item.get("route", item.get("role", "target")))
+            print(" •", json.dumps(label, ensure_ascii=True), "—", item["state"], item.get("target", ""))
+            if "expires_unix" in item:
+                print("   Expires", time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(item["expires_unix"])))
+            for key, value in item.items():
+                if isinstance(value, bool):
+                    print("  ", key.replace("_", " "), "✓" if value else "✗")
+        print(result["note"])
+    else:
+        print(json.dumps(result, indent=2))
+    return 2 if "error" in result else 0 if result.get("ok", True) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,12 @@
+/target/
+/node_modules/
+ui/node_modules/
+ui/dist/
+*.key
+*.pem
+.DS_Store
+__pycache__/
+*.pyc
+/security-lab/evidence/
+/backlog.md
+/preview/approval.html
