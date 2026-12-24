@@ -4,10 +4,12 @@ permissions:
   contents: read
 jobs:
   cli:
+    timeout-minutes: 25
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-26-intel]
+        # Homebrew builds current dependencies from source on Intel. Keep native checks below on Intel.
+        os: [ubuntu-latest, macos-26]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

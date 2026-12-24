@@ -4,11 +4,11 @@ The CLI runs as your ordinary account. It can check local configuration and prep
 
 ## Try the alpha.3 candidate
 
-The commands below for the published release still install alpha.2. For the candidate, verify the release archive and extract it into a new directory. From that directory run `sh install.sh --with-origin` with stable Rust, Cargo, and a C linker available. The candidate Homebrew formula builds the same helper. See [access and client setup](cli-coverage.md) for the extra steps to require signed requests. Use matching service and reviewer builds before enabling an origin policy.
+The commands below for the published release still install alpha.2. For the candidate, verify the release archive and extract it into a new directory. From that directory run `sh install.sh --with-origin` with stable Rust, Cargo, and a C linker available. The candidate Homebrew formula builds the same helper. On Intel Macs, Homebrew may compile Rust and its dependencies from source. If you already have Rust and Cargo, the archive avoids that extra build. See [access and client setup](cli-coverage.md) for the extra steps to require signed requests. Use matching service and reviewer builds before enabling an origin policy.
 
 ## Choose one installation method
 
-- **Homebrew on macOS or Linux.** Run `brew install brandonscript/tap/sudo-relay`. On a Mac, install Xcode Command Line Tools for Python 3.8 or newer. Linux uses Homebrew Python. If Homebrew asks for trust, review [the formula](https://github.com/brandonscript/homebrew-tap/blob/main/Formula/sudo-relay.rb) first.
+- **Homebrew on macOS or Linux.** Run `brew install brandonscript/tap/sudo-relay`. The alpha.2 formula uses the Xcode Command Line Tools Python on macOS and Homebrew Python on Linux. The alpha.3 formula uses Homebrew Python on both platforms. If Homebrew asks for trust, review [the formula](https://github.com/brandonscript/homebrew-tap/blob/main/Formula/sudo-relay.rb) first.
 - **From source.** Review the checkout and run `sh install.sh` from its root. Keep the adjacent `packaging` directory.
 - **Linux without Homebrew.** Download the [standalone installer](https://github.com/brandonscript/sudo-relay/releases/download/v0.1.0-alpha.2/install.sh). Save it, compare `sha256sum install.sh` with a trusted digest for that release, review the script, and run `sh install.sh`. The release copy includes the CLI. A digest downloaded from the same server detects corruption but cannot establish publisher identity.
 

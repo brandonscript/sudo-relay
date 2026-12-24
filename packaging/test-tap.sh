@@ -5,7 +5,7 @@ release=$(cd "${1:?provide a release directory}" && pwd)
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
 export HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_AUTOREMOVE=1
 prefix=$(brew --prefix)
-if [ -e "$prefix/bin/sudo-relay" ] || [ -L "$prefix/bin/sudo-relay" ] || [ -e "$(brew --cellar)/sudo-relay" ]; then
+if [ -e "$prefix/bin/sudo-relay-origin" ] || [ -L "$prefix/bin/sudo-relay-origin" ] || [ -e "$prefix/bin/sudo-relay" ] || [ -L "$prefix/bin/sudo-relay" ] || [ -e "$(brew --cellar)/sudo-relay" ]; then
     echo "An existing installation must be left alone" >&2
     exit 1
 fi
@@ -42,7 +42,7 @@ brew tap "$tap" "file://$work"
 tapped=yes
 if brew help trust >/dev/null 2>&1; then brew trust --formula "$formula"; fi
 installing=yes
-brew install --formula --build-from-source "$formula"
+brew install --formula "$formula"
 "$prefix/bin/sudo-relay" --version
 "$prefix/bin/sudo-relay" origin generate --key "$work/ci.key" --json > "$work/generated"
 "$prefix/bin/sudo-relay" origin public --key "$work/ci.key" --json > "$work/read"
@@ -51,3 +51,4 @@ cmp "$work/generated" "$work/read"
 brew uninstall --formula "$formula"
 installing=no
 test ! -e "$prefix/bin/sudo-relay"
+test ! -e "$prefix/bin/sudo-relay-origin"
