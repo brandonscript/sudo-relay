@@ -34,6 +34,27 @@ class Packaging(unittest.TestCase):
                                        RUSTUP_HOME=os.getenv("RUSTUP_HOME",str(Path.home()/".rustup"))), capture_output=True)
         self.assertEqual(proc.returncode == 0, success, proc.stderr)
 
+    def test_brew_upgrade_preview(self):
+        from types import SimpleNamespace
+        upgrade = runpy.run_path(str(CLI))["upgrade"]
+        exe = self.base/"Cellar/sudo-relay/0.1/bin/sudo-relay"
+        with patch.dict(upgrade.__globals__,__file__=str(exe)),patch("subprocess.run",side_effect=AssertionError):
+            result=upgrade(SimpleNamespace(archive=None,sha256=None,apply=False))
+            self.assertEqual(result["command"],[str(self.base/"bin/brew"),"upgrade","brandonscript/tap/sudo-relay"])
+
+    def test_upgrade_archive(self):
+        read = runpy.run_path(str(CLI))["upgrade_archive"]
+        digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        version,files = read(self.archive,digest,"0.1.0-alpha.2")
+        self.assertEqual(files["packaging/sudo-relay"],CLI.read_bytes())
+        with self.assertRaises(ValueError): read(self.archive,digest,version)
+        with self.assertRaises(ValueError): read(self.archive,"0"*64,"0.1.0-alpha.2")
+        with tarfile.open(self.archive,"w:gz") as tar:
+            tar.addfile(tarfile.TarInfo("../escape"))
+        with self.assertRaises(ValueError):
+            read(self.archive, hashlib.sha256(self.archive.read_bytes()).hexdigest(),"0.1.0-alpha.2")
+        self.assertFalse((self.base/"escape").exists())
+
     def test_reproducible(self):
         self.assertEqual(self.archive.read_bytes(), build(self.base / "second").read_bytes())
         digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()

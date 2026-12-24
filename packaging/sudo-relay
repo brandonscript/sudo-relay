@@ -37,7 +37,7 @@ DESTINATION_FILES = (
     "security-lab/sudo-prototype/target/release/approval-gate",
     "security-lab/sudo-prototype/target/release/libsudo_relay_pam_prototype.so",
 )
-EXTENDED_FILES = ("preview/artifact_stage.py","preview/traditional_policy.py")
+EXTENDED_FILES = ("preview/artifact_stage.py", "preview/traditional_policy.py")
 DSM_FILES = (
     "preview/dsm/inspect-identities.py",
     "preview/dsm_channel.py",
@@ -288,10 +288,10 @@ def setup(args):
         result["fingerprints"] = fingerprints(public)
         return result
     root = args.source.resolve(strict=True)
-    extended=any((root / name).exists() for name in EXTENDED_FILES)
+    extended = any((root / name).exists() for name in EXTENDED_FILES)
     if not extended and (args.physical_host or args.dsm_plan or args.authorized_until):
         raise ValueError("This source supports VM installation only, without a destination deadline")
-    required=DESTINATION_FILES+(EXTENDED_FILES if extended else ())
+    required = DESTINATION_FILES + (EXTENDED_FILES if extended else ())
     for name in required + (DSM_FILES if args.dsm_plan else ()):
         path = root / name
         if not path.is_file() or path.is_symlink() or path.resolve() != path:
@@ -1096,7 +1096,7 @@ def client_command(args):
         item = chat_route(args.route, check=not removing)
         cmd = [item["command"], *item["args"]]
     if args.origin and not args.signer:
-        args.signer=default_signer()
+        args.signer = default_signer()
     if any([args.signer, args.key, args.origin]):
         if not (
             args.signer and args.key and args.origin and re.fullmatch("[A-Za-z0-9_-]{1,64}", args.origin)
@@ -1236,6 +1236,95 @@ def client(args):
     return result
 
 
+def upgrade_archive(path, expected, installed=VERSION):
+    """Read the exact bytes once. Never extract paths or links supplied by tar."""
+    import io
+    import tarfile
+
+    if not re.fullmatch("[a-f0-9]{64}", expected or "") or not path.is_file():
+        raise ValueError("Provide the release archive and a trusted SHA-256 digest")
+    with path.open("rb") as stream:
+        raw = stream.read(4194305)
+    if len(raw) > 4194304 or hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("Release archive checksum or size mismatch")
+    required = {
+        "install.sh",
+        "packaging/sudo-relay",
+        "src/origin_wire.rs",
+        "src/bin/sudo-relay-origin.rs",
+        "packaging/origin/Cargo.toml",
+        "packaging/origin/Cargo.lock",
+    }
+    allowed = required | {"LICENSE", "README.md", "docs/installation.md", "docs/cli-coverage.md"}
+    files = {}
+    version = None
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+            for member in archive:
+                root, _, name = member.name.partition("/")
+                match = re.fullmatch(r"sudo-relay-cli-(\d+\.\d+\.\d+-alpha\.\d+)", root)
+                if (
+                    not match
+                    or name not in allowed
+                    or name in files
+                    or not member.isreg()
+                    or not 0 < member.size <= 1048576
+                ):
+                    raise ValueError("Unexpected release contents")
+                version = version or match[1]
+                if version != match[1]:
+                    raise ValueError("Mixed releases")
+                files[name] = archive.extractfile(member).read()
+    except tarfile.TarError as exc:
+        raise ValueError("Invalid release archive") from exc
+    if (
+        not required.issubset(files)
+        or ('VERSION = "' + version + '"').encode() not in files["packaging/sudo-relay"].splitlines()
+    ):
+        raise ValueError("Incomplete or inconsistent CLI release")
+
+    def numbers(value):
+        return tuple(map(int, re.findall("[0-9]+", value)))
+
+    if numbers(version) <= numbers(installed):
+        raise ValueError("Select a newer release")
+    return version, files
+
+
+def upgrade(args):
+    exe = Path(__file__).resolve()
+    if any(parent.name == "Cellar" for parent in exe.parents):
+        if args.archive or args.sha256:
+            raise ValueError("Use Homebrew for a Homebrew installation")
+        brew = next(parent for parent in exe.parents if parent.name == "Cellar").parent / "bin/brew"
+        cmd = [str(brew), "upgrade", "brandonscript/tap/sudo-relay"]
+        if not args.apply:
+            return plan("Upgrade the Homebrew CLI and origin helper.", *cmd)
+        confirm("Upgrade Sudo Relay through Homebrew?")
+        subprocess.run(cmd, check=True)
+        return dict(note="Homebrew finished. Check sudo-relay --version and doctor.")
+    if not args.archive or not args.sha256:
+        raise ValueError("Supply --archive FILE and --sha256 DIGEST together")
+    version, files = upgrade_archive(args.archive, args.sha256)
+    if not args.apply:
+        return dict(note=f"Verified CLI {version}. Use --apply to upgrade the current script installation.")
+    private = exe.parent.parent.name == ".sudo-relay-cli"
+    prefix = Path.home() / (".sudo-relay-cli" if private else ".local")
+    if exe != prefix / "bin/sudo-relay":
+        raise ValueError("Run this from the installed CLI")
+    confirm(f"Upgrade {exe} to {version}? Services and grants stay in place.")
+    with tempfile.TemporaryDirectory() as d:
+        for name, data in files.items():
+            out = Path(d) / name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+        cmd = ["/bin/sh", "install.sh"] + (["--private"] if private else []) + ["--upgrade"]
+        subprocess.run(cmd, cwd=d, check=True)
+    if subprocess.check_output([exe, "--version"], text=True).strip() != version:
+        raise ValueError("Upgrade unconfirmed. Check the installed files.")
+    return dict(note="CLI upgraded to " + version)
+
+
 def dispatch(args):
     action = args.action
     if action == "origin":
@@ -1274,6 +1363,8 @@ def dispatch(args):
         if not args.source and (args.authorized_until or args.dsm_plan or args.physical_host):
             raise ValueError("Destination options require --source")
         return setup(args)
+    if action == "upgrade" and (args.apply or args.archive or args.sha256):
+        return upgrade(args)
     if action == "upgrade" or (action == "uninstall" and args.cli):
         verb = "upgrade" if action == "upgrade" else "uninstall"
         if "Cellar" in Path(__file__).resolve().parts:
@@ -1336,9 +1427,12 @@ def main():
         ("status", "List local configuration"),
         ("doctor", "Check local services and routes"),
         ("unpair", "Plan Linux key revocation"),
-        ("upgrade", "Show CLI upgrade steps"),
     ):
         commands.add_parser(name, help=text)
+    up = commands.add_parser("upgrade", allow_abbrev=False, help="Review or apply a CLI upgrade")
+    up.add_argument("--archive", type=Path)
+    up.add_argument("--sha256")
+    up.add_argument("--apply", action="store_true")
     commands.add_parser("pair", help="Plan Linux pairing").add_argument("public_key")
     origin = commands.add_parser("origin", allow_abbrev=False, help="Create or inspect a chat host key")
     origin.add_argument("operation", choices=["generate", "public"])
@@ -1439,7 +1533,7 @@ def main():
         if os.geteuid() == 0:
             raise ValueError("Run sudo-relay as your ordinary account")
         if machine and (
-            (args.action in ("renew", "access", "boot") and args.apply)
+            (args.action in ("renew", "access", "boot", "upgrade") and args.apply)
             or getattr(args, "request_id_check", False)
         ):
             raise ValueError("Use an interactive terminal without --json")

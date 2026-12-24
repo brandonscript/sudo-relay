@@ -6,6 +6,7 @@ One JSON object and newline per Unix-socket connection. Requests are limited to 
 
 Methods:
 
+- `destination_info` reports the destination UUID, deadline, revision, origin public keys, and approving key fingerprints without requesting execution.
 - `request_execution`: `spec` with `command`, `env`, `reason`, `timeout_secs`, and optional `output_needed`. Returns `{envelope, signing_payload, digest}`.
 - `execution_status`: `id`. Returns `{id,state,pending,output_shared,outcome}`; pending/outcome may be null.
 - `cancel_execution`: `id`. Cancels pending requests only.
@@ -58,10 +59,16 @@ unfinished. The current native lab still uses its separate JSON receipt domain.
 
 Ed25519 verification uses strict verification. The broker compares the supplied number after authenticating the signature; three authenticated wrong attempts cancel the request. UI mismatches do not send a signature and therefore do not count as broker attempts.
 
+## Signed request origins
+
+After an administrator applies an access policy, the broker requires a signed origin on each submission. The chat host wrapper signs the destination UUID, origin name, timestamp, random nonce, and validated request specification. The broker checks the signature against the current policy, allows 90 seconds of clock skew, and records the nonce in the same transaction as the pending request. The approval payload includes the verified origin. An unsigned legacy request cannot use this route.
+
+Only the submission is origin authenticated. Status and cancellation still use the transport account. Anyone who can read the origin key can submit as that origin. Keep approval and administration separate from the requesting account. See [managing grants](cli-coverage.md).
+
 ## State and MCP
 
 States: pending → consumed → running → complete; pending can instead become cancelled or expired. Restart turns pending into cancelled and consumed/running into uncertain. Only consumed requests produce execution jobs. Invalid signatures never consume a request.
 
-The stdio MCP server exposes exactly three tools: request_execution, execution_status, cancel_execution. Its approval resource is `ui://sudo-relay/approval.html`, MIME `text/html;profile=mcp-app`; request_execution references it through `_meta.ui.resourceUri`. Tool results contain the pending envelope in `structuredContent`.
+The stdio MCP server exposes `destination_info`, `request_execution`, `execution_status`, and `cancel_execution`. Its approval resource is `ui://sudo-relay/approval.html`, MIME `text/html;profile=mcp-app`; request_execution references it through `_meta.ui.resourceUri`. Tool results contain the pending envelope in `structuredContent`.
 
 The UI uses the official MCP Apps SDK to receive tool results. Signing is a separate host integration. The reference card accepts initialization only from its same-origin parent and sends the decision to that parent; other hosts must securely adapt this channel rather than exposing signing as an MCP tool. No private key or generic signing endpoint is supplied to model code.

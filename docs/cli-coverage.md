@@ -4,6 +4,14 @@ These commands are in the alpha.3 candidate. The public checkout supports a Mac 
 
 A **destination** runs the command. An **origin** runs the chat client. An **approver** reviews the request and signs it. One Mac can fill all three roles. To let a chat on a Linux server ask your laptop for approval, give the server its own origin key and allow that origin under the laptop’s approval key.
 
+## Upgrade the CLI
+
+Run `sudo-relay upgrade` to see which installer owns the CLI. Alpha.2 users need to follow the [installation guide](installation.md) once to reach alpha.3. A CLI upgrade never migrates a running broker, signs a reviewer, or enables an access policy.
+
+* For Homebrew, `sudo-relay upgrade --apply` asks before invoking Homebrew. Check the tap version first.
+* From alpha.3 onward, preview a newer alpha archive with `sudo-relay upgrade --archive FILE --sha256 DIGEST`. Obtain the digest independently. The CLI checks the archive, version, and file list. Add `--apply` to run the verified installer after confirmation in Terminal. An existing origin helper is rebuilt with Cargo.
+* Run `sudo-relay --version` and `sudo-relay doctor` afterward. Refresh the client connection after updating a helper. Keep the previous verified archive and a copy of the client config. Automatic downgrade is disabled.
+
 ## Inspect an existing route
 
 1. Run `sudo-relay doctor` to check local files, service state, authorization deadlines, and any available Mac provisioning profiles. A profile warning starts seven days before expiry.

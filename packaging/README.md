@@ -9,7 +9,7 @@ sh install.sh --with-origin
 "$HOME/.local/bin/sudo-relay" doctor
 ```
 
-Homebrew includes the origin helper. The archive installer builds it with Cargo and a C linker when you select --with-origin. Omit that flag for the Python CLI alone. Use the full archive to upgrade a helper installation. Removal preserves private keys.
+Homebrew includes the origin helper. The archive installer builds it with Cargo and a C linker when you select `--with-origin`. Omit that flag for the Python CLI alone. Use the full archive to upgrade a helper installation. Removal preserves private keys.
 
 A fresh machine reports no routes until setup. Add `$HOME/.local/bin` to your PATH for shorter commands. Use `sh install.sh --upgrade` from a verified replacement release or `sh install.sh --uninstall` to remove just this CLI. Neither touches authorization or services.
 

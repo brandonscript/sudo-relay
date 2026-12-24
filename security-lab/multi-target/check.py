@@ -33,7 +33,9 @@ class Handler(socketserver.StreamRequestHandler):
         request = object_value(json.loads(self.rfile.readline(65537)))
         server.calls += 1
         method = request["method"]
-        if method == "request_execution":
+        if method == "destination_info":
+            assert server.state == "absent"
+        elif method == "request_execution":
             assert server.state == "absent"
             server.state = "pending"
         elif method == "cancel_execution":
@@ -112,7 +114,9 @@ with tempfile.TemporaryDirectory(prefix="sr-target-", dir="/tmp") as scratch, Ex
         client.process.stdin.flush()
         tools = client.rpc("tools/list", {})["tools"]
         assert isinstance(tools, list)
-        assert sorted(object_value(tool)["name"] for tool in tools) == ["cancel_execution", "execution_status", "request_execution"]
+        assert sorted(object_value(tool)["name"] for tool in tools) == ["cancel_execution", "destination_info", "execution_status", "request_execution"]
+        info = object_value(client.call("destination_info", {})["structuredContent"])
+        assert info["fixture_target"] == alias and info["state"] == "absent"
         listed = client.rpc("resources/list", {})
         resources = listed["resources"]
         assert isinstance(resources, list) and len(resources) == 1
