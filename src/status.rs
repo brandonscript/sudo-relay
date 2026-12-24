@@ -55,12 +55,11 @@ pub fn report(env: &Envelope, state: &str, shared: bool, outcome: Option<&Outcom
         "not_yet_available"
     };
     json!({
-        "execution_id":env.id,"target_id":env.machine_id,"machine_name":machine_name(&env.machine_id),"command":env.spec.command,
+        "execution_id":env.id,"target_id":env.machine_id,"machine_name":machine_name(&env.machine_id),"command":(approved && shared).then_some(&env.spec.command),
         "origin":env.origin,"approval_status":approval,"execution_status":execution,
         "selected_options":{"share_output":if approved {Some(shared)} else {None}},
         "output_status":output,
         "status_check":{"tool":"execution_status","arguments":{"id":env.id}},
-        "wait_for_change":{"tool":"wait_execution","arguments":{"id":env.id}},
         "retry_safe":false
     })
 }
@@ -85,6 +84,33 @@ mod tests {
             60,
         )
         .unwrap()
+    }
+    #[test]
+    fn status_only_echoes_arguments_with_consent() {
+        let mut env = envelope();
+        env.spec.command = Command::Argv {
+            argv: vec!["/bin/echo".into(), "PRIVATE_TOKEN".into()],
+        };
+        for state in [
+            "pending",
+            "cancelled",
+            "denied",
+            "expired",
+            "unknown",
+            "consumed",
+            "running",
+            "complete",
+            "uncertain",
+        ] {
+            assert!(!report(&env, state, false, None)
+                .to_string()
+                .contains("PRIVATE_TOKEN"));
+        }
+        assert!(report(&env, "denied", true, None)["command"].is_null());
+        assert_eq!(
+            report(&env, "complete", true, None)["command"]["argv"][1],
+            "PRIVATE_TOKEN"
+        );
     }
     #[test]
     fn approval_execution_and_consent_are_independent() {
