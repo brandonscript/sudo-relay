@@ -70,7 +70,13 @@ import Testing
 }
 
 @Test func executionErrorsDoNotUseReceiptTestCopyOrHideUncertainExecution() {
+    let stale = executionFailureNotice(ReviewError.missingSessionPort)
+    #expect(stale.title == "Restart your chat client")
+    #expect(stale.message.contains("original request"))
+    #expect(requiresErrorNotice(ReviewError.missingSessionPort))
     let failed = executionFailureNotice(ReviewError.invalidAuthority)
+    #expect(!failed.message.contains("ReviewError"))
+    #expect(!failed.message.contains("Restart"))
     #expect(failed.title == "Approval failed")
     #expect(failed.message.contains("No automatic retry"))
     #expect(!failed.message.contains("Nothing executes"))

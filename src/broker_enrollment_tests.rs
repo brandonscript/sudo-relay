@@ -187,3 +187,160 @@ fn killed_enrollment_processes_stay_blocked_until_explicit_recovery() {
         drop(job); // No executor is called in this fixture.
     }
 }
+
+#[test]
+fn stale_pending_close_preserves_enrollment_cancellation() {
+    let root = tempfile::tempdir().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(root.path().join("keys")).unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let config = Config {
+        machine_id: uuid::Uuid::new_v4().to_string(),
+        agent_uid: uid,
+        approver_uid: uid,
+        socket_gid: unsafe { libc::getegid() },
+        approval_ttl_secs: 300,
+        max_execution_secs: 300,
+        state_dir: root.path().into(),
+        socket: root.path().join("run/socket"),
+    };
+    let mut broker = Broker::open(config.clone(), true).unwrap();
+    let id = request(&mut broker, uid).id;
+    assert_eq!(broker.load(&id).unwrap().1, State::Pending);
+    // A separate administrator connection retires the request after a pending scan.
+    Broker::revoke_key(&config, true, "test").unwrap();
+    for state in [State::Expired, State::Denied, State::Cancelled] {
+        assert!(!broker.close_pending(&id, state).unwrap());
+        assert_eq!(broker.load(&id).unwrap().1, State::Cancelled);
+    }
+    let events: String = broker.db.query_row(
+        "SELECT group_concat(event,',') FROM (SELECT event FROM audit WHERE id=?1 ORDER BY seq)",
+        [&id], |row| row.get(0)).unwrap();
+    assert_eq!(events, "pending,cancelled_by_enrollment");
+}
+
+#[test]
+fn access_rules_require_fresh_proof_and_the_right_approver() {
+    use crate::access::{Access, Grant, Origin, OriginProof};
+    use crate::protocol::{PendingView, Spec};
+    let uid = unsafe { libc::geteuid() };
+    let root = tempfile::tempdir().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let config = Config {
+        machine_id: uuid::Uuid::new_v4().to_string(),
+        agent_uid: uid,
+        approver_uid: uid,
+        socket_gid: unsafe { libc::getegid() },
+        state_dir: root.path().into(),
+        socket: root.path().join("run/sock"),
+        approval_ttl_secs: 300,
+        max_execution_secs: 300,
+    };
+    let mut b = Broker::open(config.clone(), true).unwrap();
+    let host = SigningKey::from_bytes(&[1; 32]);
+    let signer = p256::ecdsa::SigningKey::from_slice(&[2; 32]).unwrap();
+    let other = p256::ecdsa::SigningKey::from_slice(&[3; 32]).unwrap();
+    let time = now();
+    let grant = |k: &p256::ecdsa::SigningKey, id: &str, end: u64| Grant {
+        key_id: id.into(),
+        scope: "id-only".into(),
+        expires: end,
+        origins: vec!["laptop".into()],
+        public_key: format!(
+            "p256-sha256:{}",
+            hex::encode(k.verifying_key().to_sec1_point(false).as_bytes())
+        ),
+    };
+    let mut a = Access {
+        machine_id: config.machine_id.clone(),
+        revision: 1,
+        origins: vec![Origin {
+            name: "laptop".into(),
+            public_key: hex::encode(host.verifying_key().to_bytes()),
+        }],
+        approvers: vec![
+            grant(&signer, "human", time + 300),
+            grant(&other, "device-b", time),
+        ],
+    };
+    Broker::access(&config, true, Some(a.clone())).unwrap();
+    assert!(Broker::access(&config, true, Some(a.clone())).is_err());
+    assert!(Broker::revoke_key(&config, true, "human").is_err());
+    let spec: Spec = serde_json::from_value(
+        serde_json::json!({"command":{"kind":"argv","argv":["/usr/bin/id","-u"]},"timeout_secs":5}),
+    )
+    .unwrap();
+    let mut proof = OriginProof {
+        name: "laptop".into(),
+        timestamp: time,
+        nonce: "aa".repeat(16),
+        signature: String::new(),
+    };
+    proof.signature = hex::encode(
+        host.sign(&proof.message(&a.machine_id, &spec).unwrap())
+            .to_bytes(),
+    );
+    let request = || Request::OriginExecution {
+        spec: spec.clone(),
+        proof: proof.clone(),
+    };
+    assert!(b
+        .handle(Request::RequestExecution { spec: spec.clone() }, uid, time)
+        .is_err());
+    let mut changed = spec.clone();
+    changed.reason = "different".into();
+    assert!(b
+        .handle(
+            Request::OriginExecution {
+                spec: changed,
+                proof: proof.clone()
+            },
+            uid,
+            time
+        )
+        .is_err());
+    assert!(b.handle(request(), uid, time + 91).is_err());
+    let view: PendingView =
+        serde_json::from_value(b.handle(request(), uid, time).unwrap().0.value().unwrap()).unwrap();
+    let e = view.envelope;
+    assert_eq!(e.origin.as_deref(), Some("laptop"));
+    let mut altered = e.clone();
+    altered.origin = None;
+    assert_ne!(
+        e.signing_payload().unwrap(),
+        altered.signing_payload().unwrap()
+    );
+    let approve = |k: &p256::ecdsa::SigningKey, id: &str| {
+        let signature: p256::ecdsa::Signature =
+            p256::ecdsa::signature::Signer::sign(k, &e.approval_payload(false).unwrap());
+        Request::Approve {
+            id: e.id.clone(),
+            key_id: id.into(),
+            number: e.number.clone(),
+            signature: hex::encode(signature.to_der().as_bytes()),
+            share_output: false,
+        }
+    };
+    assert!(b.handle(approve(&other, "device-b"), uid, time).is_err());
+    assert!(b.handle(approve(&other, "human"), uid, time).is_err());
+    assert!(b
+        .handle(approve(&signer, "human"), uid, time)
+        .unwrap()
+        .1
+        .is_some());
+    a.revision = 2;
+    a.approvers.clear();
+    assert!(Broker::access(&config, true, Some(a.clone())).is_err());
+    b.running(&e.id).unwrap();
+    b.finish(&e.id, crate::execution::Outcome::error("fixture"))
+        .unwrap();
+    assert!(b.handle(request(), uid, time).is_err());
+    Broker::access(&config, true, Some(a)).unwrap();
+    let info = b
+        .handle(Request::DestinationInfo {}, uid, time)
+        .unwrap()
+        .0
+        .value()
+        .unwrap();
+    assert_eq!(info["keys"], serde_json::json!({}));
+}

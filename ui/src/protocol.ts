@@ -3,7 +3,7 @@ import { encode } from 'cborg';
 export type Command = { kind: 'argv'; argv: string[] } | { kind: 'script'; interpreter: '/bin/sh' | '/bin/bash'; script: string };
 export interface ExecutionSpec { command: Command; env: Record<string, string>; reason: string; timeout_secs: number; output_needed: boolean }
 export interface Envelope { version: 2; machine_id: string; id: string; nonce: string; created_at: number; expires_at: number; number: string; spec: ExecutionSpec }
-export interface Pending { envelope: Envelope; signing_payload: string; digest: string }
+export interface Pending { machine_name?: string; envelope: Envelope; signing_payload: string; digest: string }
 export interface Approval { method: 'approve'; id: string; key_id: string; number: string; signature: string; share_output: boolean }
 
 function object(value: unknown): Record<string, unknown> {
@@ -54,7 +54,8 @@ export function parsePending(value: unknown): Pending {
     spec: { command: parsedCommand, env, reason: string(spec.reason), timeout_secs: integer(spec.timeout_secs), output_needed: boolean(spec.output_needed) } };
   if (!/^[1-9][0-9]$/.test(envelope.number)) throw new Error('Invalid confirmation number');
   if (envelope.expires_at <= envelope.created_at || envelope.spec.timeout_secs < 1 || envelope.spec.timeout_secs > 86400) throw new Error('Invalid request limits');
-  const result = { envelope, signing_payload: string(pending.signing_payload), digest: string(pending.digest) };
+  const result: Pending = { envelope, signing_payload: string(pending.signing_payload), digest: string(pending.digest) };
+  if (typeof pending.machine_name === 'string' && pending.machine_name.length > 0 && pending.machine_name.length <= 100 && /^[\x20-\x7e]+$/.test(pending.machine_name)) result.machine_name = pending.machine_name;
   if (result.signing_payload !== hex(payload(envelope))) throw new Error('Signing payload does not match displayed request');
   if (!/^[0-9a-f]{64}$/.test(result.digest)) throw new Error('Invalid request digest');
   return result;

@@ -23,10 +23,18 @@ public func reviewFailureNotice(_ error: Error) -> (title: String, message: Stri
 public func executionFailureNotice(_ error: Error) -> (title: String, message: String) {
     if case ReviewError.submissionUnconfirmed = error {
         return ("Approval confirmation lost",
-            "The Linux command may have run, but confirmation was lost. No retry was attempted. Check its status in chat.")
+            "The command may have run, but confirmation was lost. No retry was attempted. Check its status in chat.")
+    }
+    if case ReviewError.missingSessionPort = error {
+        return ("Restart your chat client",
+            "The relay adapter didn’t send the connection details for this review. Finish any updates, then quit and reopen your chat client. Check the original request’s status before requesting another command.")
+    }
+    if case ReviewError.invalidAuthority = error {
+        return ("Approval failed",
+            "Sudo Relay couldn’t verify the connection or signing key. Check the destination and the request’s status in chat. No automatic retry was attempted.")
     }
     return ("Approval failed",
-        "The execution review stopped. No automatic retry was attempted. " + errorSummary(error))
+        "The review stopped. Check the request’s status in chat. No automatic retry was attempted.")
 }
 
 // Authentication errors can include biometric configuration metadata in userInfo.

@@ -4,13 +4,20 @@ permissions:
   contents: read
 jobs:
   cli:
+    timeout-minutes: 25
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-26-intel]
+        # Homebrew builds current dependencies from source on Intel. Keep native checks below on Intel.
+        os: [ubuntu-latest, macos-26]
     steps:
       - uses: actions/checkout@v4
-      - run: python3 packaging/test_cli.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --bin broker --bin mcp-server --bin sudo-relay-origin
+      - run: SR_TEST_ORIGIN=1 SUDO_RELAY_MAC_BIN="$PWD/target/debug" python3 -B -m unittest discover -s packaging -v
       - run: python3 packaging/release.py release-review
       - run: ruby -c release-review/Formula/sudo-relay.rb
       - name: Verify archive and standalone installer
@@ -86,7 +93,9 @@ jobs:
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --all-features
       - name: Preview setup and transport regression checks
-        run: python3 -m unittest discover -s preview -p "test_*.py" -v
+        run: |
+          cargo build --locked --features mac-console --bin mac-console --bin mcp-server --bin sudo-relay-origin
+          SUDO_RELAY_MAC_BIN="$PWD/target/debug" SUDO_RELAY_MCP_BINARY="$PWD/target/debug/mcp-server" python3 -m unittest discover -s preview -p "test_*.py" -v
       - name: Check native review protocol bridge without authentication or execution
         if: runner.os == 'macOS'
         timeout-minutes: 3

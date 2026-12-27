@@ -62,7 +62,11 @@ func checkPeerPolicyBoundary() throws {
 @main
 @MainActor
 struct Check {
-    static func main() throws {
+    static func main() {
+        do { try runChecks() }
+        catch { FileHandle.standardError.write(Data("Native protocol check failed: \(error)\n".utf8)); exit(1) }
+    }
+    static func runChecks() throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
         let fixture = try Data(contentsOf: root.appendingPathComponent("ui/test/fixture.json"))
         let object = try JSONSerialization.jsonObject(with: fixture) as! [String: Any]
@@ -110,13 +114,14 @@ struct Check {
         do { _ = try native.decision(shareOutput: true, now: 1700000300); preconditionFailure("expired decision returned") }
         catch ReviewError.expired { }
         _ = NSApplication.shared
-        let form = try NativeReviewForm(review: native)
+        let form = try NativeReviewForm(review: native, shareOutputByDefault: true)
         precondition(form.requestText.string == native.commandText() && !form.requestText.isEditable)
         form.refresh(now: 1700000001)
-        precondition(form.approve.isEnabled && form.share.state == .off)
+        precondition(form.approve.isEnabled && form.share.state == .on)
         form.refresh(now: 1700000300)
         precondition(!form.approve.isEnabled && !form.share.isEnabled && form.deny.title == "Close")
         let scriptData = try Data(contentsOf: root.appendingPathComponent("ui/test/native-script-fixture.json"))
+        precondition(native.machineName == "local-receipt-lab")
         let script = try BrokerReview(authenticatedPending: scriptData, pairedMachine: "fixture-machine",
             machineName: "local-receipt-lab", operatingSystem: "macOS test", account: "test-user", now: 1700000001)
         let scriptForm = try NativeReviewForm(review: script)

@@ -21,3 +21,10 @@ test('expiry display reflects signed expiry rather than assuming five minutes',(
   assert.equal(remainingTime(100,100),'Expired');
   assert.equal(remainingTime(90,100),'Expired');
 });
+
+test('device labels reject control characters and preserve a target fallback',async()=>{
+  const { deviceName }=await import('../src/presentation.js');
+  assert.equal(deviceName('Office'),'Office');
+  assert.equal(deviceName('bad\nname','target-id'),'target-id');
+  assert.equal(deviceName('bad\u202ename','target-id'),'target-id');
+});

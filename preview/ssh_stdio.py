@@ -1,4 +1,5 @@
 """Unprivileged stdin/stdout carrier to the container's loopback SSH daemon."""
+import os
 import socket
 import sys
 import threading
@@ -8,7 +9,7 @@ with socket.create_connection(('127.0.0.1',int(sys.argv[1])),timeout=5) as conne
     connection.settimeout(None)
     def upload() -> None:
         try:
-            while data := sys.stdin.buffer.read1(16384):
+            while data := os.read(sys.stdin.fileno(),16384):
                 connection.sendall(data)
         except (OSError, ValueError):
             pass

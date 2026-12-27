@@ -9,6 +9,7 @@ publish = false
 crate-type = ["rlib", "staticlib"]
 
 [features]
+mac-console = ["integrated-sudo-lab", "native-execution-lab"]
 host-probe = []
 native-receipt-lab = []
 integrated-sudo-lab = []
@@ -64,4 +65,14 @@ required-features = ["native-execution-lab"]
 [[bin]]
 name = "sudo-relay-preview"
 path = "preview/broker.rs"
+required-features = ["developer-preview"]
+
+[[bin]]
+name = "mac-console"
+path = "preview/mac_console.rs"
+required-features = ["mac-console"]
+
+[[bin]]
+name = "check-command-filter"
+path = "preview/check_command_filter.rs"
 required-features = ["developer-preview"]

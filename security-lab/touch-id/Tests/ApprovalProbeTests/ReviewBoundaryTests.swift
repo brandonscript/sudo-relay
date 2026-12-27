@@ -115,15 +115,25 @@ private func edit(_ bytes: Data, key: String, value: Any) throws -> Data {
     let verifier = ReviewReceiptVerifier(signer: P256.Signing.PrivateKey().publicKey, now: 1000)
     let packet = try verifier.issue()
     let review = try AuthenticatedReview(bytes: packet.bytes, signature: packet.signature, authority: packet.authority, now: 1000)
-    let form = try NativeReviewForm(review: review)
-    #expect(form.frame.width == 580 && form.frame.height == 466)
+    let form = try NativeReviewForm(review: review, shareOutputByDefault: true)
+    #expect(form.frame.width == 580 && form.frame.height == 562)
     for view in form.subviews {
         #expect(!view.isHidden && !view.frame.isEmpty && form.bounds.contains(view.frame))
     }
     #expect(form.requestText.string == review.commandText())
     #expect(form.requestText.string.contains("/usr/bin/printf 'Review boundary test only'"))
     #expect(!form.requestText.string.contains("Nonce:") && !form.requestText.isEditable)
+    #expect(form.share.state == .on)
+    form.share.state = .off
+    form.refresh(now: 1000)
     #expect(form.share.state == .off)
+    let configuredOff = try NativeReviewForm(review: review, shareOutputByDefault: false)
+    #expect(configuredOff.share.state == .off)
+    let oldHeight = form.requestText.enclosingScrollView!.frame.height
+    form.setFrameSize(NSSize(width: 780, height: 762))
+    form.layoutSubtreeIfNeeded()
+    #expect(form.requestText.enclosingScrollView!.frame.height > oldHeight)
+    #expect(form.bounds.contains(form.approve.frame) && form.bounds.contains(form.deny.frame))
     #expect(!form.subviews.contains { ($0 as? NSTextField)?.isEditable == true })
     let labels = form.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
     #expect(labels.contains("\(review.request.machine) · \(review.request.operatingSystem) · test-user"))
@@ -174,4 +184,15 @@ private func edit(_ bytes: Data, key: String, value: Any) throws -> Data {
         let replacement = ReviewReceiptVerifier(signer: key.publicKey, now: 1001)
         #expect(replacement.status(id: id, now: 1001) == .unknown)
     }
+}
+
+@Test func outputSharingDefaultsOnAndRespectsExplicitConfiguration() {
+    let name = "sudo-relay.preference-test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: name)!
+    defer { defaults.removePersistentDomain(forName: name) }
+    #expect(ReviewPreferences.shareOutputByDefault(in: defaults))
+    defaults.set(false, forKey: ReviewPreferences.outputSharingKey)
+    #expect(!ReviewPreferences.shareOutputByDefault(in: defaults))
+    defaults.set(true, forKey: ReviewPreferences.outputSharingKey)
+    #expect(ReviewPreferences.shareOutputByDefault(in: defaults))
 }

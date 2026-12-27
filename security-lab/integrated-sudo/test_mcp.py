@@ -81,9 +81,13 @@ class McpSudo(unittest.TestCase):
         return response['result']['structuredContent']
 
     def request(self, process: subprocess.Popen[str], argv: list[str] | None = None, needed: bool = False) -> dict[str, Any]:
-        return self.value(self.tool(process, 'request_execution', {'spec': {
+        result = self.value(self.tool(process, 'request_execution', {'spec': {
             'command': {'kind': 'argv', 'argv': argv or ['/usr/bin/id', '-u']},
             'env': {}, 'reason': 'Real MCP disposable Linux test', 'timeout_secs': 5, 'output_needed': needed}}))
+
+        # The MCP display label is separate from the broker's signed request.
+        self.assertEqual(result.pop('machine_name'), os.uname().nodename)
+        return result
 
     def client(self, socket: str, operation: str, data: dict[str, Any], uid: int = 11003) -> dict[str, Any]:
         result = fixture.run([sys.executable, '-I', '/integration/approver.py', socket, operation],
@@ -106,7 +110,7 @@ class McpSudo(unittest.TestCase):
         _, socket = self.start(); mcp = self.mcp(socket)
         listed = self.rpc(mcp, 'tools/list', {})
         self.assertEqual({tool['name'] for tool in listed['result']['tools']},
-                         {'request_execution', 'execution_status', 'cancel_execution'})
+                         {'request_execution', 'execution_status', 'cancel_execution', 'destination_info', 'wait_execution'})
         view = self.request(mcp); approval = self.sign(socket, view, True)
         self.assertEqual(view, self.value(self.tool(mcp, 'execution_status', {'id': view['envelope']['id']}))['pending'])
         unavailable = self.tool(mcp, 'approve', approval)

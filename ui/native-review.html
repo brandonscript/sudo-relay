@@ -2,17 +2,26 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>sudo-relay native review</title>
+<title>Sudo Relay · Mac approval</title>
 <style>
-  :root { color-scheme: light dark; font-family: var(--font-sans, system-ui, sans-serif); }
-  body { margin: 0; padding: 16px; color: var(--color-text-primary, inherit); }
-  main { border: 1px solid #80808040; border-radius: 16px; padding: 20px; background: #8080801a; }
-  h1 { margin: 0 0 12px; font-size: 1.1rem; }
-  p { margin: 0; line-height: 1.5; }
+:root{color-scheme:light dark;font-family:var(--font-sans,system-ui,sans-serif)}
+body{margin:0;color:var(--color-text-primary,light-dark(#202123,#ececec));background:transparent}
+main{box-sizing:border-box;max-width:700px;margin:auto;padding:20px 22px;display:flex;align-items:flex-start;gap:16px}
+.mark{display:grid;place-items:center;flex:none;width:44px;height:44px;border:1px solid light-dark(#e4e5e7,#424242);border-radius:12px;background:light-dark(#f5f5f5,#2d2d2d)}
+.mark svg{width:25px;height:25px}
+section{min-width:0;flex:1}pre{margin:12px 0 0;padding:12px;border-radius:10px;background:light-dark(#f5f5f5,#202020);font:12px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto}h1{margin:0;font-size:18px;font-weight:600;line-height:1.4}
+p{margin:5px 0 0;font-size:13px;line-height:1.5;color:var(--color-text-secondary,light-dark(#62666d,#b5b5b5))}
+@media(max-width:360px){main{padding:16px;gap:12px}.mark{width:36px;height:36px}h1{font-size:16px}}
 </style>
 <main>
-  <h1>Review on your approving Mac</h1>
-  <p id="status">Approval happens in the protected native window. This chat card cannot approve. Check execution status for the result.</p>
+  <span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></span>
+  <section>
+    <h1 id="title">Approve sudo</h1>
+    <p id="status">Review the request in the Sudo Relay window on your Mac.</p>
+    <pre id="command" hidden aria-label="Executed command"></pre>
+    <p id="output-status" role="status"></p>
+    <pre id="output" hidden aria-label="Shared command output"></pre>
+  </section>
 </main>
 <!-- APPROVAL_SCRIPT -->
 </html>

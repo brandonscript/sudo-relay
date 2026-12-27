@@ -278,7 +278,7 @@ The wider protocol supports scripts, but freezing script text does not freeze th
 
 | Area | Behavior and consequence |
 |---|---|
-| Output sharing | Each approval includes your sharing choice. With sharing off, the agent receives status information such as the exit code, but stdout and stderr are empty. The reference host remembers your last choice and starts with sharing off. |
+| Output sharing | Each approval includes your sharing choice. With sharing off, the agent receives status information such as the exit code, but stdout and stderr are empty. The inline reference host remembers your last choice and starts with sharing off. The Mac reviewer starts with sharing on unless you disable it with the `shareCommandOutputByDefault` preference. Uncheck the box to keep a single result private. |
 | Output retention | Shared output is held in memory, capped at 1 MiB per stream for up to 32 completions. The next completion clears that batch. Restarting also clears it. System administrator logging, including sudo I/O logs where enabled, can retain output separately. |
 | Request ledger | Commands and scripts are stored in the private on-disk ledger. Keep secrets out of arguments, scripts, and explanations. At 10,000 records, the broker refuses new requests until an administrator archives and rotates the ledger. |
 | Expiry and timeouts | The approval window and execution timeout are separate. Approval defaults to five minutes. The Touch ID preview bounds execution at five seconds. See the [protocol](docs/protocol.md#local-transport) for configuration details. |

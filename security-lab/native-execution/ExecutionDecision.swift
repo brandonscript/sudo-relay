@@ -4,26 +4,34 @@ import ReviewCore
 
 struct ExecutionReview: NativeReviewContent {
     let broker: BrokerReview
-    var title: String { "Approve Linux command" }
-    var purposeText: String { "Run this command once on the Linux host shown above." }
+    let localBroker: Bool
+    var title: String { "Approve sudo on \(broker.machineName)" }
+    var purposeText: String {
+        if localBroker {
+            return "The Sudo Relay broker will run this command once as root on \(broker.machineName)."
+        }
+        return "Run this command once with sudo on \(broker.machineName)."
+    }
     var outputLabel: String { "Share command output with the agent" }
-    var commandLabel: String { "Command · Disposable Linux" }
+    var commandLabel: String { "Command · Run once" }
     var subtitle: String { broker.subtitle }
     var createdAt: Int64 { broker.createdAt }
     var expiresAt: Int64 { broker.expiresAt }
     func commandText() -> String { broker.commandText() }
-    func reviewText() throws -> String { try broker.detailsText(purpose: "EXECUTION APPROVAL — DISPOSABLE LINUX") }
+    func reviewText() throws -> String { try broker.detailsText(purpose: "EXECUTION APPROVAL") }
 }
 
 /// Frozen review, one decision attempt, no retry after a possibly delivered proof.
 @MainActor
 final class ExecutionDecision {
     private struct Enrollment: Decodable {
+        let purpose: String
         let machine_id: String
         let machine_name: String
         let operating_system: String
         let account: String
         let signing_key: String
+        let signing_key_id: String
     }
     private struct Fetched: Decodable {
         let enrollment: Enrollment
@@ -33,19 +41,24 @@ final class ExecutionDecision {
         let operation: String
         let enrollment: String
         let id: String
+        let session_port: UInt16?
         var signature: String? = nil
         var share_output: Bool? = nil
     }
+    private let sessionPort: UInt16?
     private let enrollment: URL
     private let publicKey: P256.Signing.PublicKey
     private var attempted = false
     let review: ExecutionReview
+    let ownerKey: Bool
     var signingKeyAccount: String { ReceiptSigningKeyStore.account(for: publicKey) }
 
-    init(enrollment: URL, requestID: String) throws {
+    init(enrollment: URL, requestID: String, sessionPort: UInt16? = nil) throws {
+        self.sessionPort = sessionPort
         self.enrollment = enrollment
-        let bytes = try Self.call(Reference(operation: "fetch", enrollment: enrollment.path, id: requestID))
+        let bytes = try Self.call(Reference(operation: "fetch", enrollment: enrollment.path, id: requestID, session_port: sessionPort))
         let fetched = try JSONDecoder().decode(Fetched.self, from: bytes)
+        ownerKey = fetched.enrollment.signing_key_id == "human-owner"
         let key = fetched.enrollment.signing_key
         guard key.hasPrefix("p256-sha256:") else { throw ReviewError.invalidAuthority }
         let hex = String(key.dropFirst("p256-sha256:".count))
@@ -59,14 +72,15 @@ final class ExecutionDecision {
         review = ExecutionReview(broker: try BrokerReview(authenticatedPending: Data(fetched.pending_json.utf8),
             pairedMachine: fetched.enrollment.machine_id, machineName: fetched.enrollment.machine_name,
             operatingSystem: fetched.enrollment.operating_system, account: fetched.enrollment.account,
-            now: Int64(Date().timeIntervalSince1970)))
+            now: Int64(Date().timeIntervalSince1970)),
+            localBroker: ["mac-console-v1", "mac-remote-v1"].contains(fetched.enrollment.purpose))
         guard review.broker.requestID == requestID else { throw ReviewError.invalidRequest }
     }
 
-    func deny() throws {
+    func deny(rejected: Bool) throws {
         guard !attempted else { throw ReviewError.alreadyDecided }
         attempted = true
-        _ = try Self.call(Reference(operation: "cancel", enrollment: enrollment.path, id: review.broker.requestID))
+        _ = try Self.call(Reference(operation: rejected ? "deny" : "cancel", enrollment: enrollment.path, id: review.broker.requestID, session_port: sessionPort))
     }
 
     func approve(publicKey loadedKey: P256.Signing.PublicKey, shareOutput: Bool,
@@ -80,7 +94,7 @@ final class ExecutionDecision {
         guard try publicKey.isValidSignature(P256.Signing.ECDSASignature(derRepresentation: signature), for: bytes) else {
             throw ReviewError.invalidProof
         }
-        _ = try Self.call(Reference(operation: "approve", enrollment: enrollment.path, id: review.broker.requestID,
+        _ = try Self.call(Reference(operation: "approve", enrollment: enrollment.path, id: review.broker.requestID, session_port: sessionPort,
             signature: signature.map { String(format:"%02x", $0) }.joined(), share_output: shareOutput))
     }
 
@@ -95,6 +109,7 @@ final class ExecutionDecision {
         }
         guard count > 0, count <= output.count else {
             if reference.operation == "approve" { throw ReviewError.submissionUnconfirmed }
+            if reference.operation == "fetch" && count == -2 { throw ReviewError.missingSessionPort }
             throw ReviewError.invalidAuthority
         }
         return Data(output.prefix(count))

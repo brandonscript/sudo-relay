@@ -10,3 +10,5 @@ __pycache__/
 /security-lab/evidence/
 /backlog.md
 /preview/approval.html
+
+/packaging/origin/target/
