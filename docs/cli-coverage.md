@@ -34,7 +34,7 @@ For removal, disable boot registration first. Use `sudo-relay setup --remove-mac
 
 ## Decide who can request and approve commands
 
-1. On the chat host, use the candidate Homebrew formula or run `sh install.sh --with-origin` from the verified release archive. Choose a private directory and generate a new origin key once.
+1. On the chat host, use the Homebrew formula or run `sh install.sh --with-origin` from the verified release archive. Choose a private directory and generate a new origin key once.
 
    ```sh
    key="$HOME/.sudo-relay-origin"
@@ -101,4 +101,4 @@ On a Mac, inspect `sudo-relay boot status`. Preview `boot enable` or `boot disab
 
 The local suite exercises policy replacement, replay prevention, stale revisions, key changes, installation payload checks, config backups, simulated service recovery, and a real development broker over MCP stdio. The signed submission stopped at pending. The read-only probe created zero requests. The separate development kit tests use a stand-in signer.
 
-Live signing, installation, cross-device routing under the new policy, Touch ID, service restart, reboot, and removal still need a separate verification pass. The candidate Homebrew formula builds the origin helper. The Linux archive includes its source and lockfile. The standalone script only installs the Python CLI.
+Live signing, installation, cross-device routing under the new policy, Touch ID, service restart, reboot, and removal still need a separate verification pass. The Homebrew formula builds the origin helper. The Linux archive includes its source and lockfile. The standalone script only installs the Python CLI.

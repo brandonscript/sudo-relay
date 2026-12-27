@@ -7,13 +7,33 @@ import io
 from pathlib import Path
 import re
 import tarfile
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build(out):
+# The last main commit before automated releases shipped alongside alpha.2.
+BASE = "73616b7557a5e8bf9297f292bdc85938a33f7f8e"
+
+
+def main_alpha():
+    history = subprocess.check_output(
+        ["git", "rev-list", "--first-parent", "HEAD"], cwd=ROOT, text=True
+    ).splitlines()
+    if BASE not in history or history[0] == BASE:
+        raise ValueError("Expected full main history after the alpha.2 baseline")
+    return 2 + history.index(BASE)
+
+
+def build(out, alpha=None):
     cli = (ROOT / "packaging/sudo-relay").read_bytes()
     version = re.search(rb'^VERSION = "([0-9]+\.[0-9]+\.[0-9]+(?:-alpha\.[0-9]+)?)"$', cli, re.M)[1].decode()
+    if alpha is not None:
+        if type(alpha) is not int or alpha < 3 or not version.startswith("0.1.0-alpha."):
+            raise ValueError("Expected a 0.1.0 alpha release starting at alpha.3")
+        stamped = f"0.1.0-alpha.{alpha}"
+        cli = cli.replace(f'VERSION = "{version}"'.encode(), f'VERSION = "{stamped}"'.encode(), 1)
+        version = stamped
     script = (ROOT / "install.sh").read_bytes()
     if script.count(b'digest = "SOURCE_TREE"') != 1 or script.count(b"embedded = None") != 1:
         raise ValueError("Installer template mismatch")
@@ -43,6 +63,11 @@ def build(out):
         files["docs/installation.md"]
         .replace(b"](../preview/", b"](" + base_url + b"preview/")
         .replace(b"](test-cases/", b"](" + base_url + b"docs/test-cases/")
+    )
+    files["docs/cli-coverage.md"] = (
+        files["docs/cli-coverage.md"]
+        .replace(b"](../preview/", b"](" + base_url + b"preview/")
+        .replace(b"](command-policy.md)", b"](" + base_url + b"docs/command-policy.md)")
     )
     for path in (
         "packaging/origin/Cargo.toml",
@@ -92,4 +117,6 @@ end
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("new_directory", type=Path)
-    print(build(parser.parse_args().new_directory))
+    parser.add_argument("--main-alpha", action="store_true", help="Number by first-parent position on main")
+    args = parser.parse_args()
+    print(build(args.new_directory, main_alpha() if args.main_alpha else None))

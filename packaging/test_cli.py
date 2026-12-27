@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from release import ROOT, build
+from release import BASE, ROOT, build, main_alpha
 
 CLI = ROOT / "packaging/sudo-relay"
 
@@ -54,6 +54,23 @@ class Packaging(unittest.TestCase):
         with self.assertRaises(ValueError):
             read(self.archive, hashlib.sha256(self.archive.read_bytes()).hexdigest(),"0.1.0-alpha.2")
         self.assertFalse((self.base/"escape").exists())
+
+    def test_main_alpha(self):
+        for history, number in [(["a", BASE], 3), (["b", "a", BASE], 4)]:
+            with patch("subprocess.check_output", return_value="\n".join(history)):
+                self.assertEqual(main_alpha(), number)
+        with patch("subprocess.check_output", return_value="shallow"):
+            with self.assertRaises(ValueError):
+                main_alpha()
+
+    def test_next_alpha_matches_archive_and_installer(self):
+        archive = build(self.base / "next", 10)
+        read = runpy.run_path(str(CLI))["upgrade_archive"]
+        version, files = read(archive, hashlib.sha256(archive.read_bytes()).hexdigest(), "0.1.0-alpha.9")
+        self.assertEqual(version, "0.1.0-alpha.10")
+        self.assertIn(version, (archive.parent / "Formula/sudo-relay.rb").read_text())
+        self.assertIn(version, (archive.parent / "install.sh").read_text())
+        self.assertIn(hashlib.sha256(files["packaging/sudo-relay"]).hexdigest().encode(), files["install.sh"])
 
     def test_reproducible(self):
         self.assertEqual(self.archive.read_bytes(), build(self.base / "second").read_bytes())

@@ -78,10 +78,10 @@ If `doctor` says “No local relay configuration found” on your first run, ins
 
 ### Linux without Homebrew
 
-Download [install.sh](https://github.com/brandonscript/sudo-relay/releases/download/v0.1.0-alpha.2/install.sh) from the [CLI prerelease](https://github.com/brandonscript/sudo-relay/releases/tag/v0.1.0-alpha.2). Check the digest, review the file, and run it as your ordinary user. You'll need Python 3.8 or newer at `/usr/bin/python3`.
+Download `install.sh` and `install.sh.sha256` from the same [CLI prerelease](https://github.com/brandonscript/sudo-relay/releases). Review the installer and run it as your ordinary user. You'll need Python 3.8 or newer at `/usr/bin/python3`.
 
 ```sh
-echo '765c1db43b153e1187d74f227c8b59cc8161b75ca0d1aabc64ef302101e4922e  install.sh' | sha256sum -c - &&
+sha256sum -c install.sh.sha256 &&
   sh install.sh
 "$HOME/.local/bin/sudo-relay" doctor
 ```
