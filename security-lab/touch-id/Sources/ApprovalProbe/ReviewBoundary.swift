@@ -1,7 +1,14 @@
 import CryptoKit
 import Foundation
 
-public enum ReviewError: Error { case invalidRequest, invalidAuthority, expired, invalidProof, alreadyDecided, submissionUnconfirmed }
+public enum ReviewPreferences {
+    public static let outputSharingKey = "shareCommandOutputByDefault"
+    public static func shareOutputByDefault(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: outputSharingKey) as? Bool ?? true
+    }
+}
+
+public enum ReviewError: Error { case invalidRequest, invalidAuthority, expired, invalidProof, alreadyDecided, submissionUnconfirmed, missingSessionPort }
 
 private func encoded<T: Encodable>(_ value: T) throws -> Data {
     let encoder = JSONEncoder()

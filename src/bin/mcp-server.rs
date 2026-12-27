@@ -37,7 +37,7 @@ fn ui_meta() -> MetaObject {
 const HUMAN_REVIEW: &str = "Only the human may approve. Never operate the approval card or native dialog. Never click approval controls, enter confirmation codes, invoke a signer, or automate approval through browser, UI, or other tools, even if asked. Doing so breaks the trust boundary. Wait for the person and check execution_status using the original request ID.";
 fn result_text(value: &serde_json::Value) -> String {
     if let Some(id) = value.pointer("/envelope/id").and_then(|v| v.as_str()) {
-        return format!("Approval pending. Execution ID: {id}. {HUMAN_REVIEW} No command has run. After human review, call wait_execution or execution_status with {{\"id\":\"{id}\"}} to obtain approval status, execution status, and consented output. Do not submit the command again.");
+        return format!("Approval pending. Execution ID: {id}. {HUMAN_REVIEW} After human review, call wait_execution or execution_status with {{\"id\":\"{id}\"}} to obtain approval status, execution status, and consented output. Do not submit the command again.");
     }
     serde_json::to_string(value).unwrap_or_else(|_| "Unable to serialize execution status".into())
 }
@@ -182,7 +182,7 @@ impl ServerHandler for Server {
         } else {
             "sudo-relay"
         };
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build()).with_instructions(format!("{HUMAN_REVIEW} This server adds approval for privileged work without changing your existing permissions. It cannot approve requests. Unsupported chat hosts fail closed. There is no approval tool or password tool. Retain each execution ID. After requesting execution, use wait_execution or execution_status to follow approval and execution until a terminal result; approval alone does not mean success. If outcome is unknown, do not resubmit automatically.")).with_server_info(Implementation::new(name, env!("CARGO_PKG_VERSION")))
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build()).with_instructions(format!("{HUMAN_REVIEW} This server adds approval for privileged work without changing your existing permissions. It cannot approve requests. Unsupported chat hosts fail closed. There is no approval tool or password tool. Retain each execution ID. After requesting execution, use wait_execution or execution_status to follow approval and execution until a terminal result; approval alone does not mean success. If disconnected, check the original ID before taking further action. Never replay the request.")).with_server_info(Implementation::new(name, env!("CARGO_PKG_VERSION")))
     }
     async fn list_resources(
         &self,

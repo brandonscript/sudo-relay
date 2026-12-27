@@ -33,7 +33,7 @@ class ReconnectingBridge:
         identifier=message.get('id')
         if identifier is None:return
         self.emit({'jsonrpc':'2.0','id':identifier,'error':{'code':-32001,
-            'message':'Backend connection lost. Outcome may be unknown; do not resubmit commands or approvals automatically.' if sent else 'Backend unavailable. This request was not forwarded.',
+            'message':'Connection lost after sending. Check the original request ID before continuing. Never replay commands or approvals.' if sent else 'Backend unavailable. This request was not forwarded.',
             'data':{'delivery':'unknown' if sent else 'not_sent','retry_safe':False}}})
 
     def wire_id(self):
@@ -207,7 +207,7 @@ class ReconnectingBridge:
                     if kind in result.get('capabilities',{}):self.emit({'jsonrpc':'2.0','method':'notifications/'+kind+'/list_changed'})
             if self.reconnect_waiter is not None:
                 waiter=self.reconnect_waiter;self.reconnect_waiter=None
-                self.emit({'jsonrpc':'2.0','id':waiter['id'],'result':{'content':[{'type':'text','text':'Backend reconnected. No commands or approvals were replayed.'}],'structuredContent':{'reconnected':True,'requests_replayed':0}}})
+                self.emit({'jsonrpc':'2.0','id':waiter['id'],'result':{'content':[{'type':'text','text':'Reconnected.'}],'structuredContent':{'reconnected':True,'requests_replayed':0}}})
             queued=self.waiting;self.waiting=[]
             for request in queued:
                 if self.ready:self.forward(request)

@@ -16,7 +16,7 @@ struct ExecutionNativeApp {
                   let port = UInt16(arguments[3]), String(port) == arguments[3], port >= 1024 else { exit(2) }
             sessionPort = port
         }
-        guard getuid() != 0, arguments == ["--enroll"] || arguments == ["--enroll-owner"] || arguments.count == 2 || sessionPort != nil else { exit(2) }
+        guard getuid() != 0, arguments == ["--enroll"] || arguments.count == 2 || sessionPort != nil else { exit(2) }
         guard CGSessionCopyCurrentDictionary() != nil else {
             FileHandle.standardError.write(Data("sudo-relay cannot access the graphical login session. A tool sandbox or headless session may block it. Launch the app with open -n -W /path/to/sudo-relay.app --args --enroll for key setup.\n".utf8))
             exit(1)
@@ -30,21 +30,20 @@ struct ExecutionNativeApp {
                     exit(0)
                 }
                 if arguments.count == 1 {
-                    let owner = arguments == ["--enroll-owner"]
-                    let store = try ReceiptSigningKeyStore(purpose: owner ? .executionOwner : .executionTrial)
-                    try enroll(store: store, owner: owner)
+                    let store = try ReceiptSigningKeyStore(purpose: .executionTrial)
+                    try enroll(store: store)
                     exit(0)
                 }
-                if arguments[0] == "--remove-key" || arguments[0] == "--remove-owner-key" {
-                    let store = try ReceiptSigningKeyStore(purpose: arguments[0] == "--remove-owner-key" ? .executionOwner : .executionTrial)
-                    try removeKey(store: store, account: arguments[1], owner: arguments[0] == "--remove-owner-key")
+                if arguments[0] == "--remove-key" {
+                    let store = try ReceiptSigningKeyStore(purpose: .executionTrial)
+                    try removeKey(store: store, account: arguments[1])
                     exit(0)
                 }
                 let decision = try ExecutionDecision(
                     enrollment: URL(fileURLWithPath: CommandLine.arguments[1]),
                     requestID: CommandLine.arguments[2], sessionPort: sessionPort)
                 let panel = try NativeReviewPanel(review: decision.review)
-                if decision.ownerKey { panel.form.approve.title = "Approve with Mac authentication" }
+                guard !decision.ownerKey else { throw ReviewError.invalidAuthority }
                 app.activate(ignoringOtherApps: true)
                 guard panel.runReview() else {
                     if Int64(Date().timeIntervalSince1970) < decision.review.expiresAt {
@@ -52,7 +51,7 @@ struct ExecutionNativeApp {
                     }
                     exit(0)
                 }
-                let store = try ReceiptSigningKeyStore(purpose: decision.ownerKey ? .executionOwner : .executionTrial)
+                let store = try ReceiptSigningKeyStore(purpose: .executionTrial)
                 let wrapped = try store.load(account: decision.signingKeyAccount)
                 let context = BiometricSigning.context()
                 context.interactionNotAllowed = true
@@ -60,8 +59,8 @@ struct ExecutionNativeApp {
                 let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: wrapped,
                     authenticationContext: context)
                 try decision.approve(publicKey: key.publicKey, shareOutput: panel.form.share.state == .on) { bytes in
-                    try BiometricSigning.signInteractive(bytes, keyData: wrapped,
-                        reason: decision.review.title, owner: decision.ownerKey).derRepresentation
+                    try BiometricSigning.signWithBiometrics(bytes, keyData: wrapped,
+                        reason: decision.review.title).derRepresentation
                 }
                 FileHandle.standardOutput.write(Data("Execution approval accepted. Check MCP status for completion.\n".utf8))
                 exit(0)
@@ -147,8 +146,8 @@ struct ExecutionNativeApp {
         let wrapped = try store.load(account: ReceiptSigningKeyStore.account(for: expected))
         guard try publicKey(wrapped).x963Representation == raw else { throw ReviewError.invalidAuthority }
         let message = Data("sudo-relay/command-policy/v1\n".utf8) + body
-        let signature = try BiometricSigning.signInteractive(message, keyData: wrapped,
-            reason: "Change sudo rules on \(target)", owner: false).derRepresentation
+        let signature = try BiometricSigning.signWithBiometrics(message, keyData: wrapped,
+            reason: "Change sudo rules on \(target)").derRepresentation
         let reply = ["device": device, "signature": signature.map { String(format: "%02x", $0) }.joined()]
         FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: reply))
     }
@@ -171,15 +170,15 @@ struct ExecutionNativeApp {
         return alert.runModal() == .alertFirstButtonReturn
     }
 
-    private static func enroll(store: ReceiptSigningKeyStore, owner: Bool) throws {
+    private static func enroll(store: ReceiptSigningKeyStore) throws {
         guard confirm(title: "Set up an approval key",
-            message: owner ? "This separate key permits Mac password or biometric confirmation. Pair it explicitly with each destination." : "Create a device-local Touch ID approval key. Only its public key is exported. Administrator pairing is required before commands can run.",
-            action: owner ? "Set up with Mac authentication" : "Set up with Touch ID") else { return }
-        let wrapped = try owner ? BiometricSigning.makeOwnerKey() : BiometricSigning.makeBiometricKey()
+            message: "Create a device-local Touch ID approval key. Only its public key is exported. Administrator pairing is required before commands can run.",
+            action: "Set up with Touch ID") else { return }
+        let wrapped = try BiometricSigning.makeBiometricKey()
         let key = try publicKey(wrapped)
         let challenge = Data("sudo-relay/disposable-linux-key-setup/v1:\(UUID().uuidString)".utf8)
-        let signature = try BiometricSigning.signInteractive(challenge, keyData: wrapped,
-            reason: "Set up a sudo-relay approval key", owner: owner)
+        let signature = try BiometricSigning.signWithBiometrics(challenge, keyData: wrapped,
+            reason: "Set up a sudo-relay approval key")
         guard key.isValidSignature(signature, for: challenge) else { throw ReviewError.invalidProof }
         let account = try store.store(wrapped, publicKey: key)
         print("Stored approval key fingerprint: \(account)")
@@ -197,7 +196,7 @@ struct ExecutionNativeApp {
                 let keychain_group: String
                 let approver_uid: UInt32
             }
-            let candidate = PublicCandidate(purpose: owner ? "execution-owner-key-candidate-not-paired" : "execution-lab-public-key-candidate-not-paired", signing_key: "p256-sha256:" + key.x963Representation.map {
+            let candidate = PublicCandidate(purpose: "execution-lab-public-key-candidate-not-paired", signing_key: "p256-sha256:" + key.x963Representation.map {
                 String(format: "%02x", $0)
             }.joined(), keychain_account: account, keychain_group: store.group, approver_uid: getuid())
             let encoder = JSONEncoder()
@@ -206,7 +205,6 @@ struct ExecutionNativeApp {
                 "Downloads/sudo-relay-execution-key-\(account).json")
             try encoder.encode(candidate).write(to: output, options: .withoutOverwriting)
             print("Approval key stored and read back. Public candidate: \(output.path)")
-            print("No verifier paired. Nothing executed.")
         } catch {
             // Avoid leaving an unreported key when readback or public export fails.
             try store.remove(account: account)
@@ -214,18 +212,18 @@ struct ExecutionNativeApp {
         }
     }
 
-    private static func removeKey(store: ReceiptSigningKeyStore, account: String, owner: Bool) throws {
+    private static func removeKey(store: ReceiptSigningKeyStore, account: String) throws {
         try ReceiptSigningKeyStore.validateAccount(account)
         guard confirm(title: "Remove this approval key?", message: "Key fingerprint: \(account)\nThis removes only the local key. Broker revocation is a separate step.",
-                      action: owner ? "Remove with Mac authentication" : "Remove with Touch ID") else { return }
+                      action: "Remove with Touch ID") else { return }
         let wrapped = try store.load(account: account)
         let key = try publicKey(wrapped)
         guard ReceiptSigningKeyStore.account(for: key) == account else { throw ReviewError.invalidAuthority }
         let challenge = Data("sudo-relay/disposable-linux-key-removal/v1:\(UUID().uuidString)".utf8)
-        let signature = try BiometricSigning.signInteractive(challenge, keyData: wrapped,
-            reason: "Remove one sudo-relay approval key", owner: owner)
+        let signature = try BiometricSigning.signWithBiometrics(challenge, keyData: wrapped,
+            reason: "Remove one sudo-relay approval key")
         guard key.isValidSignature(signature, for: challenge) else { throw ReviewError.invalidProof }
         try store.remove(account: account)
-        print("Approval key removed. Nothing executed.")
+        print("Approval key removed.")
     }
 }

@@ -81,9 +81,13 @@ class McpSudo(unittest.TestCase):
         return response['result']['structuredContent']
 
     def request(self, process: subprocess.Popen[str], argv: list[str] | None = None, needed: bool = False) -> dict[str, Any]:
-        return self.value(self.tool(process, 'request_execution', {'spec': {
+        result = self.value(self.tool(process, 'request_execution', {'spec': {
             'command': {'kind': 'argv', 'argv': argv or ['/usr/bin/id', '-u']},
             'env': {}, 'reason': 'Real MCP disposable Linux test', 'timeout_secs': 5, 'output_needed': needed}}))
+
+        # The MCP display label is separate from the broker's signed request.
+        self.assertEqual(result.pop('machine_name'), os.uname().nodename)
+        return result
 
     def client(self, socket: str, operation: str, data: dict[str, Any], uid: int = 11003) -> dict[str, Any]:
         result = fixture.run([sys.executable, '-I', '/integration/approver.py', socket, operation],

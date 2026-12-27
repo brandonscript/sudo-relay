@@ -680,7 +680,8 @@ mod tests {
         enrollment.identity.clear();
         enrollment.known_hosts.clear();
         enrollment.ssh_user = None;
-        enrollment.validate(501).unwrap();
+        assert_eq!(enrollment.validate(501).is_ok(), cfg!(target_os = "macos"));
+        assert!(validate_console_command(&env.spec).is_err());
         assert!(prepare(&enrollment, &env.id, &status(&env), 101).is_err());
     }
 
