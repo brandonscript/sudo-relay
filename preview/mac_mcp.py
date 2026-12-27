@@ -1,10 +1,10 @@
 """Unprivileged stdio MCP bridge; opens a protected reviewer, never signs proofs."""
 from __future__ import annotations
 from contextlib import nullcontext
+import errno
 import importlib.util
 import json
 import os
-import select
 from pathlib import Path
 import stat
 import subprocess
@@ -13,7 +13,8 @@ import threading
 from typing import Any
 import uuid
 
-MAX_LINE=16*1024*1024
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+
 
 def protected(path: Path) -> None:
     if not path.is_absolute():raise PermissionError('absolute protected path required')
@@ -34,7 +35,7 @@ def load(path: Path) -> dict[str,Any]:
     if 'carrier_command' in value:
         carrier=value['carrier_command']
         if not isinstance(carrier,list) or not carrier or not all(isinstance(x,str) and '\x00' not in x for x in carrier) or not Path(carrier[0]).is_absolute():raise ValueError('invalid carrier command')
-        if type(value['local_port']) is not int or not 1<=value['local_port']<=65535:raise ValueError('invalid local port')
+        if type(value['local_port']) is not int or not 0<=value['local_port']<=65535:raise ValueError('invalid local port')
     command=value['mcp_command']
     if not isinstance(command,list) or not command or len(command)>64 or not all(isinstance(x,str) and '\x00' not in x for x in command):raise ValueError('invalid MCP command')
     for name in ('reviewer','enrollment'):
@@ -45,7 +46,8 @@ def load(path: Path) -> dict[str,Any]:
 
 
 class ReviewTrigger:
-    def __init__(self,reviewer: str,enrollment: str) -> None:
+    def __init__(self,reviewer: str,enrollment: str,session_port: int|None=None) -> None:
+        self.session_port=session_port
         self.reviewer=reviewer;self.enrollment=enrollment
         self.pending:set[str|int]=set();self.seen:set[str]=set();self.lock=threading.Lock()
         self.child:subprocess.Popen[bytes]|None=None
@@ -80,13 +82,25 @@ class ReviewTrigger:
         self.seen.add(request_id)
         if self.child is not None and self.child.poll() is None:
             print('A protected review is already open; cancel this request or open it manually after reviewing.',file=sys.stderr);return
-        self.child=subprocess.Popen([self.reviewer,self.enrollment,request_id],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL)
+        arguments=[self.reviewer,self.enrollment,request_id]
+        if self.session_port is not None:
+            arguments.extend(['--loopback-port',str(self.session_port)])
+        self.child=subprocess.Popen(arguments,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL)
 
     def stop(self) -> None:
         if self.child is not None and self.child.poll() is None:
             self.child.terminate()
             try:self.child.wait(timeout=5)
             except subprocess.TimeoutExpired:self.child.kill();self.child.wait(timeout=5)
+
+
+def session_config(config: dict[str,Any], port: int) -> dict[str,Any]:
+    command=config['mcp_command']
+    if (type(port) is not int or not 1024<=port<=65535 or config['local_port']!=0
+            or command[0]!='/usr/bin/ssh' or command.count('-p')!=1
+            or command[-3:-1]!=['-p','0'] or not command[-1].endswith('@127.0.0.1')):
+        raise ValueError('expected pinned loopback SSH command with session port placeholder')
+    return dict(config,mcp_command=command[:-2]+[str(port),command[-1]],session_port=port)
 
 
 def bridge(config: dict[str,Any]) -> None:
@@ -96,57 +110,30 @@ def bridge(config: dict[str,Any]) -> None:
         spec=importlib.util.spec_from_file_location("preview_loopback",path)
         if spec is None or spec.loader is None:raise RuntimeError("carrier unavailable")
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-        carrier=module.LoopbackRelay("","preview",command=config["carrier_command"],port=config["local_port"],connections=3,idle_timeout=None)
-    with carrier:
+        try:
+            carrier=module.LoopbackRelay("","preview",command=config["carrier_command"],port=config["local_port"],connections=4,idle_timeout=None)
+        except OSError as error:
+            if config["local_port"]==0 or error.errno!=errno.EADDRINUSE:raise
+            # The inner SSH connection authenticates the pinned host even on a shared byte carrier.
+            # Compatibility for signed reviewers pinned to a fixed port.
+            carrier=nullcontext()
+    with carrier as active:
+        if config.get('local_port')==0:
+            config=session_config(config,active.port)
         forward(config)
 
 
 def forward(config: dict[str,Any]) -> None:
-    trigger=ReviewTrigger(config['reviewer'],config['enrollment'])
-    child=subprocess.Popen(config['mcp_command'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
-    failed=threading.Event()
-    def upload() -> None:
-        assert child.stdin
-        pending=b''
-        try:
-            while not failed.is_set():
-                if not select.select([sys.stdin.fileno()],[],[],.1)[0]:continue
-                data=os.read(sys.stdin.fileno(),65536)
-                if not data:
-                    if pending:raise ValueError('unterminated MCP input')
-                    break
-                pending+=data
-                while b'\n' in pending:
-                    line,pending=pending.split(b'\n',1)
-                    if len(line)+1>MAX_LINE:raise ValueError('oversized MCP input')
-                    trigger.request(json.loads(line));child.stdin.write(line+b'\n');child.stdin.flush()
-                if len(pending)>=MAX_LINE:raise ValueError('oversized MCP input')
-        except (OSError,ValueError,RuntimeError) as error:
-            print('MCP input stopped: '+str(error),file=sys.stderr);failed.set();child.terminate()
-        finally:
-            try:child.stdin.close()
-            except OSError:pass
-    thread=threading.Thread(target=upload,daemon=True);thread.start()
-    try:
-        assert child.stdout
-        while line:=child.stdout.readline(MAX_LINE+1):
-            if len(line)>MAX_LINE or not line.endswith(b'\n'):raise ValueError('oversized MCP response')
-            message=json.loads(line)
-            sys.stdout.buffer.write(line);sys.stdout.buffer.flush()
-            try:trigger.response(message)
-            except (ValueError,OSError) as error:print('Protected review not opened: '+str(error),file=sys.stderr)
-        if failed.is_set() or child.wait(timeout=5)!=0:raise RuntimeError('remote MCP stopped')
-    finally:
-        failed.set()
-        trigger.stop()
-        if child.poll() is None:child.terminate()
-        try:child.wait(timeout=5)
-        except subprocess.TimeoutExpired:child.kill();child.wait(timeout=5)
-        thread.join(timeout=5)
+    from mcp_bridge import forward as reconnecting_forward
+    trigger=ReviewTrigger(config['reviewer'],config['enrollment'],config.get('session_port'))
+    timeout=60 if '-oConnectTimeout=45' in config['mcp_command'] else 10
+    try:reconnecting_forward(config['mcp_command'],trigger.request,trigger.response,timeout=timeout)
+    finally:trigger.stop()
 
 def main() -> None:
     if sys.platform!='darwin' or os.geteuid()==0 or len(sys.argv)!=2:raise RuntimeError('ordinary Mac account and protected adapter config required')
     if os.stat('/dev/console').st_uid!=os.getuid():raise RuntimeError('log out of the signing account and use the approving Mac console account')
+    protected(Path(__file__).resolve());protected(Path(__file__).with_name('mcp_bridge.py').resolve())
     bridge(load(Path(sys.argv[1])))
 
 if __name__=='__main__':main()

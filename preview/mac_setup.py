@@ -4,6 +4,9 @@ import base64,hashlib,json,os,plistlib,tempfile,pwd,re,shutil,socket,stat,subpro
 from pathlib import Path
 from datetime import datetime,timezone
 
+# Isolated installer Python must resolve only the adjacent reviewed helpers.
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+
 
 def run(argv: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(argv,check=True,capture_output=True,timeout=60,**kwargs)
@@ -18,12 +21,23 @@ def validate(plan: dict) -> None:
     if type(plan.get('version')) is not int or plan.get('version')!=1:raise ValueError('invalid setup version')
     uuid.UUID(plan['machine_id'])
     if not re.fullmatch(r'human|device-[A-Za-z0-9_-]{1,57}',plan.get('signing_key_id','human')):raise ValueError('Invalid approving key ID')
+    if plan.get('command_policy') not in (None,'id-only','approved-argv-v1'):raise ValueError('unknown command policy')
     for key in ('machine_name','operating_system','account','agent_account','review_account','lima_vm'):
         text=plan[key]
         if not isinstance(text,str) or not text or len(text)>100 or not text.isascii() or any(ord(c)<32 or ord(c)>126 for c in text):raise ValueError('invalid target label')
-    for key in ('agent_account','review_account','lima_vm'):
+    for key in ('agent_account','review_account'):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}',plan[key]) or plan[key]=='root':raise ValueError('invalid transport identity')
-    if plan['agent_account']==plan['review_account']:raise ValueError('separate channel identities required')
+    from ssh_carrier import command_for
+    command_for(plan['lima_vm'],plan['remote_port'])
+    profile=plan.get('transport_profile')
+    if profile=='dsm-forced-roles-v1':
+        ids=[plan.get(field) for field in ('sponsor_uid','agent_role_uid','review_role_uid')]
+        if any(type(value) is not int or value<=0 for value in ids) or len(set(ids))!=3:
+            raise ValueError('distinct DSM runtime identities required')
+        if plan['agent_account']!=plan['account'] or plan['review_account']!=plan['account']:
+            raise ValueError('DSM forced channels must use the sponsoring login')
+    elif profile is not None:raise ValueError('unknown transport profile')
+    elif plan['agent_account']==plan['review_account']:raise ValueError('separate channel identities required')
     for field in ('agent_transport_public_key','review_transport_public_key'):
         fields=plan[field].split()
         if len(fields)!=2 or fields[0]!='ssh-ed25519':raise ValueError('invalid transport public key')
@@ -74,6 +88,8 @@ def prepare(connection: Path,candidate: Path,app: Path,vm: str,destination: Path
           'signing_key':key['signing_key'],'key_fingerprint':key['keychain_account'],
           'team':team[1],'bundle_id':info['CFBundleIdentifier'],'keychain_group':key['keychain_group'],'cdhash':digest[1],
           'binary_sha256':hashlib.sha256((app/'Contents/MacOS/sudo-relay').read_bytes()).hexdigest()}
+    for field in ('transport_profile','sponsor_uid','agent_role_uid','review_role_uid','command_policy','signing_key_id'):
+        if field in target:plan[field]=target[field]
     validate(plan)
     stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     output=destination/('sudo-relay-plan-'+stamp+'-'+uuid.uuid4().hex[:8]);output.mkdir(mode=0o700)
@@ -122,7 +138,7 @@ def install(app_source: Path,plan_path: Path,key_directory: Path) -> None:
         for path in (app,*app.rglob('*')):
             os.chown(path,0,0);path.chmod(0o755 if path.is_dir() or path==binary else 0o644)
         source=Path(__file__).resolve().parent
-        for name in ('mac_mcp.py','mac_setup.py','ssh_carrier.py','install_context.py'):
+        for name in ('mac_mcp.py','mcp_bridge.py','mac_setup.py','ssh_carrier.py','install_context.py'):
             (target/name).write_bytes(read_source(source/name,uid,account.pw_gid));(target/name).chmod(0o644)
         (target/'loopback.py').write_bytes(read_source(source.parent/'security-lab/native-execution/loopback.py',uid,account.pw_gid));(target/'loopback.py').chmod(0o644)
         for name in ('agent','review'):
@@ -132,11 +148,16 @@ def install(app_source: Path,plan_path: Path,key_directory: Path) -> None:
             if not matches_transport_key(public,plan[role+'_transport_public_key']):raise ValueError('transport private key does not match target pairing')
             (target/role).chmod(0o640)
         (target/'known_hosts').write_text(plan['host_key']);(target/'known_hosts').chmod(0o644)
-        with socket.socket() as listener:listener.bind(('127.0.0.1',0));port=listener.getsockname()[1]
+        # Only reviewers that declare support can follow a per-process port.
+        port=0
+        if info.get('SRSessionCarrier') is not True:
+            with socket.socket() as listener:listener.bind(('127.0.0.1',0));port=listener.getsockname()[1]
         enrollment={'version':1,'purpose':'linux-developer-preview-v1','approver_uid':uid,'machine_id':plan['machine_id'],
           'machine_name':plan['machine_name'],'operating_system':plan['operating_system'],'account':plan['account'],
           'signing_key':plan['signing_key'],'signing_key_id':plan.get('signing_key_id','human'),'port':port,'ssh_user':plan['review_account'],
           'known_hosts':str(target/'known_hosts'),'identity':str(target/'review')}
+        if port==0:enrollment['session_carrier']=True
+        if plan.get('command_policy') is not None:enrollment['command_policy']=plan['command_policy']
         (target/'enrollment.json').write_text(json.dumps(enrollment,indent=2)+'\n');(target/'enrollment.json').chmod(0o644)
         ssh=['/usr/bin/ssh','-F','/dev/null','-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','HostKeyAlias=sudo-relay-linux',
              '-o',f'UserKnownHostsFile="{target}/known_hosts"','-o','GlobalKnownHostsFile=/dev/null','-o','IdentitiesOnly=yes','-o','IdentityAgent=none',

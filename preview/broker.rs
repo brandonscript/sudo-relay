@@ -98,6 +98,9 @@ fn main() -> Result<()> {
                 sponsor: e.sponsor,
             }),
         ),
+        "policy-history" | "policy-apply" if args.len() == 2 => {
+            sudo_relay::command_policy::manage(&e.config, &args[0])
+        }
         "access-status" | "access-apply" if args.len() == 2 => {
             sudo_relay::access::manage(&e.config, &args[0])
         }

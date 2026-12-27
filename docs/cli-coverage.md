@@ -1,6 +1,6 @@
 # Manage Sudo Relay from the terminal
 
-These commands are in the alpha.3 candidate. The public checkout supports a Mac reviewer and an Ubuntu VM. Remote Mac destinations, DSM, persistent Mac services, and destination renewal require separate development builds. The published alpha.2 CLI and older service bundles lack the new access controls. Use a matching broker, MCP server, reviewer, and CLI. The examples assume you run the development CLI as your ordinary account.
+Use a matching broker, MCP server, reviewer, and CLI from the same checkout. The alpha.2 release predates these commands. Run the CLI as your ordinary account. The Mac destination requires an existing signing setup and is limited to `/usr/bin/id -u`. See the [Mac broker review](../preview/mac-console-review.md) before pairing.
 
 A **destination** runs the command. An **origin** runs the chat client. An **approver** reviews the request and signs it. One Mac can fill all three roles. To let a chat on a Linux server ask your laptop for approval, give the server its own origin key and allow that origin under the laptop’s approval key.
 
@@ -20,23 +20,17 @@ Run `sudo-relay upgrade` to see which installer owns the CLI. Alpha.2 users need
 
 Anyone with the public pairing data can calculate its short code. Compare the full fingerprint over an independent channel before trusting a new device. Never give an agent a confirmation code, password, or private key.
 
-## Prepare a remote Mac (development builds only)
+## Pair two Macs (development build)
 
-Use [the installation guide](installation.md) for Linux and DSM. The remote Mac path currently requires an approving Mac with a local biometric enrollment, an existing signed target, a reviewed build archive, and SSH access to the destination through your SSH agent. The destination account must be logged in at the Mac console. Mac trials allow only `/usr/bin/id -u`.
+Run the same development CLI on both Macs. If you used the private installer, substitute `~/.sudo-relay-cli/bin/sudo-relay` for `sudo-relay`. The public Homebrew prerelease lacks this workflow. Use the same console account you intend to authorize, and leave both Macs logged in. The approving Mac needs the development checkout, build tools, a local enrolled reviewer, and two installed reviewers signed by the same team. The destination needs Remote Login, a trusted SSH host key, and an unused service identity. Configure a single SSH IdentityFile whose public key is available in your agent. Both Macs must resolve the destination’s .local name.
 
-From the reviewed checkout on the approving Mac, run `sudo-relay setup --source . --remote-mac mac.json`. This prints a command for review. Running that command separately signs the reviewer and prepares two uniquely named folders in Downloads. It does not install either one.
+1. From the reviewed checkout on the approving Mac, run `sudo-relay setup --remote-mac Office` to preview and add `--apply` to build, sign, and transfer the destination setup. The CLI checks the SSH route twice and stores the two roles separately. Leave the signing terminal open to compare the two setup digests.
+2. On each Mac, run `sudo-relay setup --install-mac Office --apply`. Match the full digest for that role against the signing terminal. The destination creates two temporary jobs and an isolated account. The approving Mac installs its protected reviewer. The broker starts locked. If both roles are already installed and the broker reports an empty revision 1, start at step 3.
+3. On the destination Mac, run `sudo-relay --enroll` in Terminal or an interactive SSH session (`ssh -t Office`). Verify the SSH host key first. Two terminals on the same computer cannot protect you against a compromise of that computer. For independent verification, compare the hashes directly on the two Macs. To filter offers by SSH source address, use `sudo-relay --enroll Laptop Laptop.local 192.0.2.8`. Any one match is enough. Short names use .local. The SSH helper reports the address, so this filter is for convenience only. Always compare the full hash. Leave Terminal open. It waits up to ten minutes for one offer over the existing SSH route. No extra network port opens.
+4. On the approving Mac, run `sudo-relay --pair Office`. Check the name and IP address before sending. A hostname, UUID, or IP must identify one saved Mac. Compare the full pairing SHA-256 shown in both terminals, the command, and the expiry. If they match, type the code from the approving Mac into the waiting terminal on the destination and authenticate there. Press Return without a code to decline. Both terminals report success after the destination confirms revision 2. If confirmation is lost, check `sudo-relay access --status` on the destination before doing anything else.
+5. On the approving Mac, run `sudo-relay client probe --mac Office`, then `sudo-relay client add --mac Office --apply` to register the route with Codex. The probe sends no execution request. Reload the client and verify a single request manually.
 
-| Field in mac.json | Value |
-| --- | --- |
-| `archive`, `sha` | Absolute path to the reviewed build ZIP and its SHA-256 digest |
-| `targets`, `identity` | Array of installed comparison target UUIDs and the 40-character signing certificate fingerprint |
-| `host`, `account`, `uid` | Destination hostname without .local, console account, and numeric UID |
-| `number` | Unused destination service UID and GID from 401 to 499 |
-| `hostkey`, `public` | Destination Ed25519 SSH host public key and the SSH agent’s public identity, each on one line including its key type |
-| `key_id` | `human` for the initial reviewer, or a distinct ID such as `device-laptop` |
-| `existing` | Optional destination UUID. Include it for an additional reviewer to produce only the approving Mac kit. |
-
-Keep each kit on its intended machine. Review the account, key, and UUID before running its install script. A new remote Mac starts with an empty access policy at revision 1. If either step fails, leave it locked. Each kit has a separate removal script. One machine cannot undo the other machine’s installation.
+For removal, disable boot registration first. Use `sudo-relay setup --remove-mac Office` on each machine and review the effects before adding `--apply`. Removing the destination deletes its local trial data. The CLI keeps setup state in its private directory. Older manually installed roles lack this state and cannot use this removal path. The Apple signing profile can expire before the grant.
 
 ## Decide who can request and approve commands
 
@@ -76,6 +70,10 @@ Start with a fresh status export. Pick one change and save the resulting plan to
 | `--revoke device-laptop` | Remove one approver |
 
 Review the entire replacement before applying. Verify each retained reviewer with `access --verify next.json`. A removed reviewer should fail that check. For recovery, review a new revision based on the last known good plan and exclude any keys that should stay revoked.
+
+## Limit commands on a destination
+
+[Write a YAML or JSON policy, review changes, and audit applied revisions](command-policy.md). Existing platform and pairing restrictions still apply.
 
 ## Connect a chat client
 

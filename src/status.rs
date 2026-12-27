@@ -60,6 +60,7 @@ pub fn report(env: &Envelope, state: &str, shared: bool, outcome: Option<&Outcom
         "selected_options":{"share_output":if approved {Some(shared)} else {None}},
         "output_status":output,
         "status_check":{"tool":"execution_status","arguments":{"id":env.id}},
+        "wait_for_change":{"tool":"wait_execution","arguments":{"id":env.id}},
         "retry_safe":false
     })
 }

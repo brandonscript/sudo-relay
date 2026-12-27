@@ -93,7 +93,9 @@ jobs:
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --all-features
       - name: Preview setup and transport regression checks
-        run: python3 -m unittest discover -s preview -p "test_*.py" -v
+        run: |
+          cargo build --locked --features mac-console --bin mac-console --bin mcp-server --bin sudo-relay-origin
+          SUDO_RELAY_MAC_BIN="$PWD/target/debug" SUDO_RELAY_MCP_BINARY="$PWD/target/debug/mcp-server" python3 -m unittest discover -s preview -p "test_*.py" -v
       - name: Check native review protocol bridge without authentication or execution
         if: runner.os == 'macOS'
         timeout-minutes: 3

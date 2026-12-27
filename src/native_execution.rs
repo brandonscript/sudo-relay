@@ -1,4 +1,4 @@
-//! Explicit disposable-Linux execution lab. Never accepts receipt enrollment.
+//! Native execution reviewer. Never accepts receipt enrollment.
 use crate::{
     approval_key::ApprovalKey,
     broker::read_protected_file,
@@ -26,12 +26,41 @@ struct Enrollment {
     account: String,
     signing_key: String,
     signing_key_id: String,
+    #[serde(default)]
     port: u16,
     #[serde(default)]
+    session_carrier: bool,
+    #[serde(default)]
     ssh_user: Option<String>,
+    #[serde(default)]
+    command_policy: Option<String>,
+    #[serde(default)]
     known_hosts: PathBuf,
+    #[serde(default)]
     identity: PathBuf,
 }
+/// Use the reviewer's exact decoder and key validation for the Mac service as well.
+#[cfg(feature = "mac-console")]
+pub fn console_public_key(
+    enrollment: &[u8],
+    config: &crate::broker::Config,
+    sponsor: &str,
+    key_id: &str,
+) -> Result<String> {
+    let value: Enrollment = serde_json::from_slice(enrollment)?;
+    value.validate(config.approver_uid)?;
+    ensure!(
+        value.purpose == "mac-console-v1"
+            && value.machine_id == config.machine_id
+            && value.account == sponsor
+            && value.signing_key_id == key_id
+            && value.machine_name == crate::status::machine_name("")
+            && value.operating_system == "macOS",
+        "reviewer enrollment does not match this Mac and broker policy"
+    );
+    Ok(value.signing_key)
+}
+
 fn known_hosts_option(path: &Path) -> Result<String> {
     let path = path.to_str().context("host pin path must be UTF-8")?;
     ensure!(
@@ -44,8 +73,72 @@ fn known_hosts_option(path: &Path) -> Result<String> {
     Ok(format!("UserKnownHostsFile=\"{path}\""))
 }
 
+#[derive(Debug)]
+struct MissingSessionPort;
+
+impl std::fmt::Display for MissingSessionPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("missing session port")
+    }
+}
+
+impl std::error::Error for MissingSessionPort {}
+
 impl Enrollment {
+    fn bind_session(&mut self, port: Option<u16>) -> Result<()> {
+        match port {
+            Some(value)
+                if self.session_carrier
+                    && self.purpose == "linux-developer-preview-v1"
+                    && self.port == 0
+                    && value >= 1024 =>
+            {
+                self.port = value;
+                Ok(())
+            }
+            None if !self.session_carrier => Ok(()),
+            None if self.purpose == "linux-developer-preview-v1" && self.port == 0 => {
+                Err(MissingSessionPort.into())
+            }
+            _ => anyhow::bail!("unexpected session carrier"),
+        }
+    }
+
     fn validate(&self, uid: u32) -> Result<()> {
+        ensure!(
+            matches!(
+                self.command_policy.as_deref(),
+                None | Some("id-only") | Some("approved-argv-v1")
+            ),
+            "unknown command policy"
+        );
+        let local = self.purpose == "mac-console-v1";
+        let remote_mac = self.purpose == "mac-remote-v1";
+        if remote_mac {
+            ensure!(
+                cfg!(target_os = "macos")
+                    && self.operating_system == "macOS"
+                    && self.command_policy.as_deref() == Some("id-only")
+                    && (self.signing_key_id == "human"
+                        || self.signing_key_id.starts_with("device-"))
+                    && !self.session_carrier
+                    && self.ssh_user.as_deref() == Some(self.account.as_str())
+                    && self.port == 22
+                    && self.machine_name.len() <= 63
+                    && !self.machine_name.starts_with('-')
+                    && !self.machine_name.ends_with('-')
+                    && self
+                        .machine_name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                "invalid remote Mac enrollment"
+            );
+        }
+        ensure!(
+            self.command_policy.as_deref() != Some("approved-argv-v1")
+                || self.purpose == "linux-developer-preview-v1",
+            "command policy requires a protected installed target"
+        );
         ensure!(
             self.version == 1
                 && matches!(
@@ -53,6 +146,8 @@ impl Enrollment {
                     "disposable-linux-execution-v1"
                         | "disposable-linux-vm-execution-v1"
                         | "linux-developer-preview-v1"
+                        | "mac-console-v1"
+                        | "mac-remote-v1"
                 ),
             "wrong enrollment purpose"
         );
@@ -60,31 +155,49 @@ impl Enrollment {
             uid != 0 && self.approver_uid == uid,
             "wrong reviewer account"
         );
-        ensure!(
-            self.port != 0 && self.known_hosts.is_absolute() && self.identity.is_absolute(),
-            "invalid SSH target"
-        );
-        ensure!(
-            self.purpose != "linux-developer-preview-v1" || self.ssh_user.is_some(),
-            "explicit preview SSH account required"
-        );
-        let ssh_user = self.ssh_user.as_deref().unwrap_or("approver");
-        ensure!(
-            ssh_user != "root"
-                && !ssh_user.starts_with('-')
-                && !ssh_user.is_empty()
-                && ssh_user.len() <= 64
-                && ssh_user
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-            "invalid SSH review account"
-        );
+        if local {
+            ensure!(
+                cfg!(target_os = "macos")
+                    && self.port == 0
+                    && !self.session_carrier
+                    && self.ssh_user.is_none()
+                    && self.known_hosts.as_os_str().is_empty()
+                    && self.identity.as_os_str().is_empty()
+                    && matches!(self.signing_key_id.as_str(), "human" | "human-owner")
+                    && self.command_policy.as_deref() == Some("id-only"),
+                "invalid console enrollment"
+            );
+        } else {
+            ensure!(
+                self.port != 0 && self.known_hosts.is_absolute() && self.identity.is_absolute(),
+                "invalid SSH target"
+            );
+            ensure!(
+                self.purpose != "linux-developer-preview-v1" || self.ssh_user.is_some(),
+                "explicit preview SSH account required"
+            );
+            let ssh_user = self.ssh_user.as_deref().unwrap_or("approver");
+            ensure!(
+                ssh_user != "root"
+                    && !ssh_user.starts_with('-')
+                    && !ssh_user.is_empty()
+                    && ssh_user.len() <= 64
+                    && ssh_user
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "invalid SSH review account"
+            );
+        }
         uuid::Uuid::parse_str(&self.machine_id)?;
         ensure!(
             matches!(ApprovalKey::parse(&self.signing_key)?, ApprovalKey::P256(_)),
             "P-256 required"
         );
         crate::broker::validate_key_id(&self.signing_key_id)?;
+        ensure!(
+            local || self.signing_key_id != "human-owner",
+            "owner keys require explicit console pairing"
+        );
         for label in [&self.machine_name, &self.operating_system, &self.account] {
             ensure!(
                 !label.is_empty()
@@ -97,16 +210,44 @@ impl Enrollment {
     }
 
     fn call(&self, request: Request) -> Result<Value> {
+        if self.purpose == "mac-console-v1" {
+            let socket = Path::new("/private/var/db/sudo-relay/ipc")
+                .join(self.approver_uid.to_string())
+                .join("broker.sock");
+            return crate::transport::call_protected(&socket, &request);
+        }
+        let mac = self.purpose == "mac-remote-v1";
         let pin = read_protected_file(&self.known_hosts, 4096)?;
         let pin = std::str::from_utf8(&pin)?.trim();
         ensure!(
-            pin.starts_with("sudo-relay-linux ssh-ed25519 ") && pin.lines().count() == 1,
+            pin.starts_with(if mac {
+                "sudo-relay-mac ssh-ed25519 "
+            } else {
+                "sudo-relay-linux ssh-ed25519 "
+            }) && pin.lines().count() == 1,
             "invalid host pin"
         );
         // Transport identity is not an approval key; it only opens the forced channel.
-        read_protected_file(&self.identity, 4096)?;
-        let mut child = Process::new("/usr/bin/ssh")
-            .env_clear()
+        let identity = read_protected_file(&self.identity, 4096)?;
+        if mac {
+            let key = std::str::from_utf8(&identity)?;
+            ensure!(
+                key.lines().count() == 1
+                    && (key.starts_with("ssh-rsa ") || key.starts_with("ssh-ed25519 ")),
+                "public SSH identity required"
+            );
+        }
+        let mut ssh = Process::new("/usr/bin/ssh");
+        ssh.env_clear();
+        if mac {
+            ssh.env(
+                "SSH_AUTH_SOCK",
+                std::env::var_os("SSH_AUTH_SOCK").context("SSH agent missing")?,
+            );
+        } else {
+            ssh.args(["-o", "IdentityAgent=none"]);
+        }
+        let mut child=ssh
             .args(["-F", "/dev/null", "-T"])
             .args([
                 "-o",
@@ -114,7 +255,7 @@ impl Enrollment {
                 "-o",
                 "StrictHostKeyChecking=yes",
                 "-o",
-                "HostKeyAlias=sudo-relay-linux",
+                if mac {"HostKeyAlias=sudo-relay-mac"} else {"HostKeyAlias=sudo-relay-linux"},
             ])
             .arg("-o")
             .arg(known_hosts_option(&self.known_hosts)?)
@@ -123,8 +264,7 @@ impl Enrollment {
                 "GlobalKnownHostsFile=/dev/null",
                 "-o",
                 "IdentitiesOnly=yes",
-                "-o",
-                "IdentityAgent=none",
+
             ])
             .args([
                 "-o",
@@ -144,16 +284,16 @@ impl Enrollment {
                 "-o",
                 "ControlMaster=no",
             ])
-            .args(["-o", "ConnectTimeout=3", "-o", "ConnectionAttempts=1"])
+            .args(["-o", if mac {"ConnectTimeout=45"} else {"ConnectTimeout=3"}, "-o", "ConnectionAttempts=1"])
             .arg("-i")
             .arg(&self.identity)
             .arg("-p")
             .arg(self.port.to_string())
             .arg(format!(
-                "{}@127.0.0.1",
-                self.ssh_user.as_deref().unwrap_or("approver")
+                "{}@{}",
+                self.ssh_user.as_deref().unwrap_or("approver"), if mac { format!("{}.local",self.machine_name) } else { "127.0.0.1".into() }
             ))
-            .arg("review")
+            .arg(if mac { "exec '/Library/Application Support/sudo-relay/mac-console/mac-console' remote-review" } else {"review"})
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -167,7 +307,7 @@ impl Enrollment {
                 let mut bytes = Vec::new();
                 stdout.take(131073).read_to_end(&mut bytes).map(|_| bytes)
             });
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(if mac { 60 } else { 10 });
             let status = loop {
                 if let Some(status) = child.try_wait()? {
                     break status;
@@ -201,18 +341,38 @@ impl Enrollment {
 enum Operation {
     Fetch {
         enrollment: PathBuf,
+        session_port: Option<u16>,
         id: String,
     },
     Approve {
         enrollment: PathBuf,
+        session_port: Option<u16>,
         id: String,
         signature: String,
         share_output: bool,
     },
     Cancel {
         enrollment: PathBuf,
+        session_port: Option<u16>,
         id: String,
     },
+    Deny {
+        enrollment: PathBuf,
+        session_port: Option<u16>,
+        id: String,
+    },
+}
+
+/// The local reviewer and the Mac executor must agree on the exact request.
+pub fn validate_console_command(spec: &crate::protocol::Spec) -> Result<()> {
+    spec.validate()?;
+    ensure!(
+        matches!(&spec.command, Command::Argv { argv } if argv == &["/usr/bin/id","-u"])
+            && spec.env.is_empty()
+            && spec.timeout_secs <= 30,
+        "outside Mac trial policy"
+    );
+    Ok(())
 }
 
 fn prepare(
@@ -226,19 +386,31 @@ fn prepare(
         "not pending execution"
     );
     let pending = &status["pending"];
-    let review: Value = serde_json::from_slice(&crate::native_review::prepare(
+    let review: Value = serde_json::from_slice(&crate::review_core::prepare(
         &serde_json::to_vec(pending)?,
         &enrollment.machine_id,
         now,
     )?)?;
     let envelope: Envelope = serde_json::from_value(review["envelope"].clone())?;
-    ensure!(
-        envelope.id == id
-            && matches!(&envelope.spec.command, Command::Argv { argv } if argv == &["/usr/bin/id", "-u"])
-            && envelope.spec.env.is_empty()
-            && envelope.spec.timeout_secs <= 30,
-        "outside fixed Linux trial"
-    );
+    ensure!(envelope.id == id, "wrong execution reference");
+    if matches!(
+        enrollment.purpose.as_str(),
+        "mac-console-v1" | "mac-remote-v1"
+    ) {
+        validate_console_command(&envelope.spec)?;
+    } else {
+        let approved_argv = enrollment.command_policy.as_deref() == Some("approved-argv-v1");
+        let allowed = matches!(&envelope.spec.command, Command::Argv { argv } if
+            !argv.is_empty() && Path::new(&argv[0]).is_absolute() &&
+            (approved_argv || (argv.len() == 2 && argv[1] == "-u" &&
+                matches!(argv[0].as_str(), "/usr/bin/id" | "/usr/lib/cargo/bin/coreutils/id"))));
+        ensure!(
+            allowed
+                && envelope.spec.env.is_empty()
+                && (approved_argv || envelope.spec.timeout_secs <= 30),
+            "outside enrolled Linux command policy"
+        );
+    }
     Ok((
         envelope,
         json!({"enrollment": enrollment, "pending_json":serde_json::to_string(pending)?}),
@@ -254,14 +426,23 @@ fn handle(
     let id = match &operation {
         Operation::Fetch { id, .. }
         | Operation::Approve { id, .. }
-        | Operation::Cancel { id, .. } => id,
+        | Operation::Cancel { id, .. }
+        | Operation::Deny { id, .. } => id,
     };
     let status = call(Request::ExecutionStatus { id: id.clone() })?;
-    if matches!(&operation, Operation::Cancel { .. }) {
+    if matches!(
+        &operation,
+        Operation::Cancel { .. } | Operation::Deny { .. }
+    ) {
+        let denied = matches!(&operation, Operation::Deny { .. });
+        let expected = if denied { "denied" } else { "cancelled" };
         let closed = |value: &Value| {
             value["id"] == id.as_str()
                 && value["receipt_only"] != true
-                && matches!(value["state"].as_str(), Some("cancelled" | "expired"))
+                && matches!(
+                    value["state"].as_str(),
+                    Some("cancelled" | "denied" | "expired")
+                )
         };
         if closed(&status) {
             return Ok(json!({"closed":true,"state":status["state"]}));
@@ -272,7 +453,12 @@ fn handle(
                 && status["state"] == "pending",
             "review cannot be cancelled"
         );
-        let reply = match call(Request::CancelExecution { id: id.clone() }) {
+        let request = if denied {
+            Request::DenyExecution { id: id.clone() }
+        } else {
+            Request::CancelExecution { id: id.clone() }
+        };
+        let reply = match call(request) {
             Ok(reply) => reply,
             Err(error) => {
                 // A remote cancellation or expiry may have raced the first status read.
@@ -285,15 +471,17 @@ fn handle(
             }
         };
         ensure!(
-            reply["id"] == id.as_str() && reply["state"] == "cancelled",
+            reply["id"] == id.as_str() && reply["state"] == expected,
             "cancellation unconfirmed"
         );
-        return Ok(json!({"closed":true,"state":"cancelled"}));
+        return Ok(json!({"closed":true,"state":expected}));
     }
     let (envelope, fetched) = prepare(enrollment, id, &status, now)?;
     match operation {
         Operation::Fetch { .. } => Ok(fetched),
-        Operation::Cancel { .. } => unreachable!("handled before pending review preparation"),
+        Operation::Cancel { .. } | Operation::Deny { .. } => {
+            unreachable!("handled before pending review preparation")
+        }
         Operation::Approve {
             id,
             signature,
@@ -323,14 +511,32 @@ fn handle(
 
 fn dispatch(input: &[u8]) -> Result<Vec<u8>> {
     let operation: Operation = serde_json::from_slice(input)?;
-    let path = match &operation {
-        Operation::Fetch { enrollment, .. }
-        | Operation::Approve { enrollment, .. }
-        | Operation::Cancel { enrollment, .. } => enrollment,
+    let (path, port) = match &operation {
+        Operation::Fetch {
+            enrollment,
+            session_port,
+            ..
+        }
+        | Operation::Approve {
+            enrollment,
+            session_port,
+            ..
+        }
+        | Operation::Cancel {
+            enrollment,
+            session_port,
+            ..
+        }
+        | Operation::Deny {
+            enrollment,
+            session_port,
+            ..
+        } => (enrollment, *session_port),
     };
     ensure!(path.is_absolute(), "absolute enrollment required");
-    let enrollment: Enrollment =
+    let mut enrollment: Enrollment =
         serde_json::from_slice(&read_protected_file(Path::new(path), 4096)?)?;
+    enrollment.bind_session(port)?;
     enrollment.validate(unsafe { libc::geteuid() })?;
     Ok(serde_json::to_vec(&handle(
         operation,
@@ -358,6 +564,7 @@ pub unsafe extern "C" fn sudo_relay_execution_review(
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
             bytes.len() as isize
         }
+        Ok(Err(error)) if error.is::<MissingSessionPort>() => -2,
         _ => -1,
     }
 }
@@ -382,6 +589,26 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remote_mac_requires_pinned_id_only_route() {
+        let (mut e, _, _, _) = fixture();
+        e.purpose = "mac-remote-v1".into();
+        e.machine_name = "Example".into();
+        e.operating_system = "macOS".into();
+        e.ssh_user = Some(e.account.clone());
+        e.signing_key_id = "human".into();
+        e.port = 22;
+        e.command_policy = Some("id-only".into());
+        e.validate(501).unwrap();
+        for bad in ["host.local", "bad host", "-proxy", "host;id"] {
+            e.machine_name = bad.into();
+            assert!(e.validate(501).is_err());
+        }
+        e.machine_name = "Example".into();
+        e.command_policy = Some("approved-argv-v1".into());
+        assert!(e.validate(501).is_err());
+    }
     fn fixture() -> (Enrollment, Envelope, Value, SigningKey) {
         let key = SigningKey::from_slice(&[39; 32]).unwrap();
         let enrollment = Enrollment {
@@ -398,7 +625,9 @@ mod tests {
             ),
             signing_key_id: "native".into(),
             port: 2222,
+            session_carrier: false,
             ssh_user: Some("approver".into()),
+            command_policy: None,
             known_hosts: "/protected/hosts".into(),
             identity: "/protected/identity".into(),
         };
@@ -410,6 +639,140 @@ mod tests {
         let status = status(&envelope);
         (enrollment, envelope, status, key)
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn session_port_requires_opted_in_linux_target_and_preserves_identity() {
+        let (mut e, _, _, _) = fixture();
+        assert!(e.bind_session(Some(50000)).is_err());
+        e.purpose = "linux-developer-preview-v1".into();
+        assert!(e.bind_session(Some(50000)).is_err());
+        e.session_carrier = true;
+        assert!(e.bind_session(Some(50000)).is_err());
+        e.port = 0;
+        assert!(e.bind_session(None).unwrap_err().is::<MissingSessionPort>());
+        assert!(!e
+            .bind_session(Some(22))
+            .unwrap_err()
+            .is::<MissingSessionPort>());
+        e.purpose = "mac-console-v1".into();
+        assert!(e.bind_session(Some(50000)).is_err());
+        e.purpose = "linux-developer-preview-v1".into();
+        let mut expected = serde_json::to_value(&e).unwrap();
+        e.bind_session(Some(50000)).unwrap();
+        e.validate(501).unwrap();
+        expected["port"] = json!(50000);
+        assert_eq!(serde_json::to_value(&e).unwrap(), expected);
+        assert!(e.bind_session(Some(50001)).is_err());
+    }
+
+    #[test]
+    fn linux_id_alias_is_not_a_mac_command() {
+        let (mut enrollment, mut env, _, _) = fixture();
+        env.spec.command = Command::Argv {
+            argv: vec!["/usr/lib/cargo/bin/coreutils/id".into(), "-u".into()],
+        };
+        enrollment.validate(501).unwrap();
+        prepare(&enrollment, &env.id, &status(&env), 101).unwrap();
+        enrollment.purpose = "mac-console-v1".into();
+        enrollment.command_policy = Some("id-only".into());
+        enrollment.signing_key_id = "human".into();
+        enrollment.port = 0;
+        enrollment.identity.clear();
+        enrollment.known_hosts.clear();
+        enrollment.ssh_user = None;
+        enrollment.validate(501).unwrap();
+        assert!(prepare(&enrollment, &env.id, &status(&env), 101).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn console_only_uses_the_local_pinned_transport() {
+        let (mut e, env, _, _) = fixture();
+        e.purpose = "mac-console-v1".into();
+        e.command_policy = Some("id-only".into());
+        e.signing_key_id = "human".into();
+        assert!(e.validate(501).is_err());
+        e.port = 0;
+        e.identity.clear();
+        e.known_hosts.clear();
+        e.ssh_user = None;
+        e.validate(501).unwrap();
+        e.signing_key_id = "human-owner".into();
+        e.validate(501).unwrap();
+        e.signing_key_id = "unknown".into();
+        assert!(e.validate(501).is_err());
+        e.signing_key_id = "human".into();
+        assert!(e.validate(502).is_err());
+        prepare(&e, &env.id, &status(&env), 101).unwrap();
+        e.command_policy = Some("approved-argv-v1".into());
+        assert!(e.validate(501).is_err());
+        e.purpose = "linux-developer-preview-v1".into();
+        assert!(e.validate(501).is_err());
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn console_reviewer_and_real_broker_agree_on_one_decision() -> Result<()> {
+        use crate::broker::{Broker, Config};
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(unsafe { libc::geteuid() } != 0, "ordinary user test only");
+        for key_id in ["human", "human-owner"] {
+            let (mut e, sample, _, key) = fixture();
+            e.purpose = "mac-console-v1".into();
+            e.command_policy = Some("id-only".into());
+            e.signing_key_id = key_id.into();
+            e.port = 0;
+            e.ssh_user = None;
+            e.identity.clear();
+            e.known_hosts.clear();
+            e.validate(501)?;
+            let dir = tempfile::tempdir()?;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+            std::fs::create_dir(dir.path().join("keys"))?;
+            let config = Config {
+                machine_id: e.machine_id.clone(),
+                agent_uid: 502,
+                approver_uid: 501,
+                socket_gid: 20,
+                state_dir: dir.path().into(),
+                socket: dir.path().join("run/broker.sock"),
+                approval_ttl_secs: 300,
+                max_execution_secs: 30,
+            };
+            Broker::pair_key(&config, true, key_id, &e.signing_key)?;
+            let mut broker = Broker::open(config, true)?;
+            let (reply, job) =
+                broker.handle(Request::RequestExecution { spec: sample.spec }, 502, 100)?;
+            assert!(job.is_none());
+            let env =
+                serde_json::from_value::<crate::protocol::PendingView>(reply.value()?)?.envelope;
+            let mut jobs = Vec::new();
+            let mut call = |request| {
+                let (reply, job) = broker.handle(request, 501, 101)?;
+                if let Some(job) = job {
+                    jobs.push(job);
+                }
+                reply.value()
+            };
+            let review = handle(
+                Operation::Fetch {
+                    enrollment: "/unused".into(),
+                    session_port: None,
+                    id: env.id.clone(),
+                },
+                &e,
+                &mut call,
+                101,
+            )?;
+            assert_eq!(review["enrollment"]["signing_key_id"], key_id);
+            let proof: Signature = key.sign(&env.approval_payload(false)?);
+            let approve = || operation(&env, hex::encode(proof.to_der().as_bytes()), false);
+            assert_eq!(handle(approve(), &e, &mut call, 101)?["approved"], true);
+            assert!(handle(approve(), &e, &mut call, 101).is_err());
+            assert_eq!(jobs.len(), 1);
+            assert!(!jobs[0].share_output);
+        }
+        Ok(())
+    }
     fn status(env: &Envelope) -> Value {
         let bytes = env.signing_payload().unwrap();
         json!({"id":env.id,"state":"pending","pending":{"envelope":env,"signing_payload":hex::encode(&bytes),"digest":hex::encode(Sha256::digest(&bytes))}})
@@ -417,6 +780,7 @@ mod tests {
     fn operation(env: &Envelope, signature: String, share_output: bool) -> Operation {
         Operation::Approve {
             enrollment: "/unused".into(),
+            session_port: None,
             id: env.id.clone(),
             signature,
             share_output,
@@ -465,6 +829,20 @@ mod tests {
         assert!(serde_json::from_value::<Enrollment>(data).is_err());
     }
     #[test]
+    fn review_accepts_ubuntu_uutils_id_without_allowing_other_commands() {
+        let (enrollment, mut env, _, _) = fixture();
+        env.spec.command = Command::Argv {
+            argv: vec!["/usr/lib/cargo/bin/coreutils/id".into(), "-u".into()],
+        };
+        assert!(prepare(&enrollment, &env.id, &status(&env), 101).is_ok());
+        for path in ["/tmp/id", "/usr/lib/cargo/bin/coreutils/whoami"] {
+            env.spec.command = Command::Argv {
+                argv: vec![path.into(), "-u".into()],
+            };
+            assert!(prepare(&enrollment, &env.id, &status(&env), 101).is_err());
+        }
+    }
+    #[test]
     fn frozen_review_rejects_receipts_expiry_other_target_and_other_command() {
         let (enrollment, env, mut status, _) = fixture();
         prepare(&enrollment, &env.id, &status, 101).unwrap();
@@ -482,13 +860,48 @@ mod tests {
         assert!(prepare(&enrollment, &env.id, &self::status(&changed), 101).is_err());
     }
     #[test]
+    fn installed_argv_policy_allows_patch_commands_but_preserves_signed_review_boundaries() {
+        let (mut enrollment, mut env, _, _) = fixture();
+        env.spec.command = Command::Argv {
+            argv: vec![
+                "/usr/syno/sbin/synoupgrade".into(),
+                "--check-pat".into(),
+                "/protected/patch.pat".into(),
+            ],
+        };
+        env.spec.timeout_secs = 1800;
+        assert!(prepare(&enrollment, &env.id, &status(&env), 101).is_err());
+        enrollment.command_policy = Some("approved-argv-v1".into());
+        assert!(enrollment.validate(501).is_err());
+        enrollment.purpose = "linux-developer-preview-v1".into();
+        enrollment.validate(501).unwrap();
+        prepare(&enrollment, &env.id, &status(&env), 101).unwrap();
+        let mut tampered = status(&env);
+        tampered["pending"]["envelope"]["spec"]["command"]["argv"][1] = json!("--patch");
+        assert!(prepare(&enrollment, &env.id, &tampered, 101).is_err());
+        env.spec.timeout_secs = crate::protocol::MAX_EXECUTION_TIMEOUT_SECS;
+        prepare(&enrollment, &env.id, &status(&env), 101).unwrap();
+        env.spec.timeout_secs = 1800;
+        env.spec.env.insert("PATH".into(), "/tmp".into());
+        assert!(prepare(&enrollment, &env.id, &status(&env), 101).is_err());
+        env.spec.env.clear();
+        env.spec.command = Command::Script {
+            interpreter: "/bin/sh".into(),
+            script: "id -u".into(),
+        };
+        assert!(prepare(&enrollment, &env.id, &status(&env), 101).is_err());
+        enrollment.command_policy = Some("unknown".into());
+        assert!(enrollment.validate(501).is_err());
+    }
+    #[test]
     fn closing_remotely_cancelled_or_expired_review_never_submits_another_decision() {
         let (enrollment, env, _, _) = fixture();
-        for state in ["cancelled", "expired"] {
+        for state in ["cancelled", "denied", "expired"] {
             let mut reads = 0;
             let result = handle(
                 Operation::Cancel {
                     enrollment: "/unused".into(),
+                    session_port: None,
                     id: env.id.clone(),
                 },
                 &enrollment,
@@ -505,6 +918,7 @@ mod tests {
             for operation in [
                 Operation::Fetch {
                     enrollment: "/unused".into(),
+                    session_port: None,
                     id: env.id.clone(),
                 },
                 operation(&env, String::new(), false),
@@ -542,6 +956,7 @@ mod tests {
             let result = handle(
                 Operation::Cancel {
                     enrollment: "/unused".into(),
+                    session_port: None,
                     id: env.id.clone(),
                 },
                 &enrollment,
@@ -607,6 +1022,7 @@ mod tests {
             let result = handle(
                 Operation::Cancel {
                     enrollment: "/unused".into(),
+                    session_port: None,
                     id: env.id.clone(),
                 },
                 &enrollment,
@@ -634,6 +1050,7 @@ mod tests {
             assert!(handle(
                 Operation::Cancel {
                     enrollment: "/unused".into(),
+                    session_port: None,
                     id: env.id.clone()
                 },
                 &enrollment,
@@ -670,6 +1087,32 @@ mod tests {
             );
             assert!(result.is_err());
             assert_eq!(submissions, 1);
+        }
+    }
+    #[test]
+    fn deny_button_uses_explicit_denial_and_requires_matching_ack() {
+        let (enrollment, env, _, _) = fixture();
+        for acknowledged in ["denied", "cancelled"] {
+            let mut sent = 0;
+            let result = handle(
+                Operation::Deny {
+                    enrollment: "/unused".into(),
+                    session_port: None,
+                    id: env.id.clone(),
+                },
+                &enrollment,
+                |request| match request {
+                    Request::ExecutionStatus { .. } => Ok(status(&env)),
+                    Request::DenyExecution { id } => {
+                        sent += 1;
+                        Ok(json!({"id":id,"state":acknowledged}))
+                    }
+                    _ => panic!("denial must not cancel, approve, or request execution"),
+                },
+                101,
+            );
+            assert_eq!(sent, 1);
+            assert_eq!(result.is_ok(), acknowledged == "denied");
         }
     }
 }

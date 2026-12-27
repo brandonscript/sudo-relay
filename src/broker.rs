@@ -284,7 +284,7 @@ impl Broker {
         Ok(owner)
     }
 
-    fn open_database(config: &Config, development: bool) -> Result<Connection> {
+    pub(crate) fn open_database(config: &Config, development: bool) -> Result<Connection> {
         let owner = Self::state_owner(config, development)?;
         let path = config.state_dir.join("state.sqlite3");
         match fs::OpenOptions::new()
@@ -303,6 +303,9 @@ impl Broker {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, envelope TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, key_id TEXT);
             CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY, time INTEGER NOT NULL, id TEXT NOT NULL, event TEXT NOT NULL, key_id TEXT);
+            CREATE TABLE IF NOT EXISTS command_history(revision INTEGER PRIMARY KEY, entry TEXT NOT NULL, digest TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS policy_immutable BEFORE UPDATE ON command_history BEGIN SELECT RAISE(ABORT,'immutable history'); END;
+            CREATE TRIGGER IF NOT EXISTS policy_no_delete BEFORE DELETE ON command_history BEGIN SELECT RAISE(ABORT,'immutable history'); END;
             CREATE TABLE IF NOT EXISTS access_history(revision INTEGER PRIMARY KEY, policy TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS origin_nonces(nonce TEXT PRIMARY KEY, issued INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS revoked_keys(id TEXT PRIMARY KEY);")?;
@@ -317,7 +320,7 @@ impl Broker {
         tx.commit()?;
         Ok(db)
     }
-    fn retire_pending(db: &Connection, key_id: &str) -> Result<()> {
+    pub(crate) fn retire_pending(db: &Connection, key_id: &str) -> Result<()> {
         db.execute("INSERT INTO audit(time,id,event,key_id) SELECT unixepoch(),id,'cancelled_by_enrollment',?1 FROM requests WHERE state='pending'", [key_id])?;
         db.execute(
             "UPDATE requests SET state='cancelled' WHERE state='pending'",
@@ -683,6 +686,7 @@ impl Broker {
                         == access.as_ref().map(|a| a.revision),
                     "policy changed during request"
                 );
+                crate::command_policy::enforce(&tx, &envelope.spec)?;
                 if let (Some(a), Some(p)) = (access, proof) {
                     ensure!(
                         a.approvers
@@ -768,6 +772,7 @@ impl Broker {
                     env.spec.timeout_secs <= self.config.max_execution_secs,
                     "execution timeout exceeds administrator maximum"
                 );
+                crate::command_policy::enforce(&tx, &env.spec)?;
                 let key = if let Some(a) = access {
                     let g = a.grant(
                         &key_id,
@@ -848,12 +853,12 @@ impl Broker {
             params![key, consumed],
             |row| row.get(0),
         )?;
+        let raw: String = tx.query_row("SELECT envelope FROM requests WHERE id=?1", [id], |r| {
+            r.get(0)
+        })?;
+        let env: Envelope = serde_json::from_str(&raw)?;
+        crate::command_policy::enforce(&tx, &env.spec)?;
         let retired = if let Some(a) = Access::current(&tx)? {
-            let raw: String =
-                tx.query_row("SELECT envelope FROM requests WHERE id=?1", [id], |r| {
-                    r.get(0)
-                })?;
-            let env: Envelope = serde_json::from_str(&raw)?;
             let time = now();
             time >= env.expires_at
                 || time < env.created_at

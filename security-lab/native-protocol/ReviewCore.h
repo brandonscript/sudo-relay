@@ -26,6 +26,7 @@ int32_t sudo_relay_submit_receipt(const uint8_t *input, size_t input_len);
 // Returns 1 for matching cancellation acknowledgement, -1 otherwise. No retries.
 int32_t sudo_relay_cancel_receipt(const uint8_t *input, size_t input_len);
 
-// Explicit disposable-Linux execution build only. Never accepts receipt enrollment.
+// Native execution review only. Returns the byte count, -2 for a missing
+// per-session port, or -1 for other failures. Never retry a decision.
 intptr_t sudo_relay_execution_review(const uint8_t *input, size_t input_len,
     uint8_t *output, size_t capacity);

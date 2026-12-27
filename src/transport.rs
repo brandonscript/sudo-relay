@@ -188,6 +188,15 @@ pub fn serve_sudo_preview(config: Config, executor: Arc<dyn SudoLabExecutor>) ->
     );
     serve_mode(config, false, Dispatch::SudoLab(executor))
 }
+#[cfg(all(target_os = "macos", feature = "mac-console"))]
+pub fn serve_mac_console(config: Config, executor: Arc<dyn SudoLabExecutor>) -> Result<()> {
+    ensure!(
+        unsafe { libc::getuid() == 0 && libc::geteuid() == 0 },
+        "administrator service required"
+    );
+    serve_mode(config, false, Dispatch::SudoLab(executor))
+}
+
 #[derive(Clone)]
 enum Dispatch {
     #[cfg(feature = "integrated-sudo-lab")]

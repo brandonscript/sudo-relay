@@ -12,12 +12,12 @@ struct BrokerReview: NativeReviewContent {
     }
     private struct Envelope: Decodable, Sendable {
         let version: Int
-        let origin: String?
         let machine_id: String
         let id: String
         let nonce: String
         let created_at: Int64
         let expires_at: Int64
+        let origin: String?
         let number: String
         let spec: Spec
     }
@@ -47,6 +47,7 @@ struct BrokerReview: NativeReviewContent {
     private let prepared: Prepared
     private let shared: Data
     private let withheld: Data
+    let machineName: String
     let subtitle: String
     var createdAt: Int64 { prepared.envelope.created_at }
     var expiresAt: Int64 { prepared.envelope.expires_at }
@@ -59,6 +60,7 @@ struct BrokerReview: NativeReviewContent {
         }
     }
 
+    #if !os(iOS) && !PHONE_REVIEW
     init(protectedEnrollment: URL, requestID: String) throws {
         self.protectedEnrollment = protectedEnrollment
         struct Reference: Encodable { let enrollment: String; let id: String }
@@ -79,9 +81,11 @@ struct BrokerReview: NativeReviewContent {
         prepared = fetched.review
         shared = try Self.decodeHex(prepared.approval_shared)
         withheld = try Self.decodeHex(prepared.approval_withheld)
-        subtitle = "\(fetched.enrollment.machine_name) · \(fetched.enrollment.operating_system) · \(fetched.enrollment.account)" + (prepared.envelope.origin.map { " · from \($0)" } ?? "")
+        machineName = fetched.enrollment.machine_name
+        subtitle = "\(fetched.enrollment.machine_name) · \(fetched.enrollment.operating_system) · \(fetched.enrollment.account)"
     }
 
+    #endif
     init(authenticatedPending: Data, pairedMachine: String, machineName: String,
          operatingSystem: String, account: String, now: Int64) throws {
         guard now >= 0, authenticatedPending.count <= 65536, !pairedMachine.isEmpty,
@@ -105,9 +109,11 @@ struct BrokerReview: NativeReviewContent {
         prepared = try JSONDecoder().decode(Prepared.self, from: Data(output.prefix(count)))
         shared = try Self.decodeHex(prepared.approval_shared)
         withheld = try Self.decodeHex(prepared.approval_withheld)
+        self.machineName = machineName
         subtitle = "\(machineName) · \(operatingSystem) · \(account)" + (prepared.envelope.origin.map { " · from \($0)" } ?? "")
     }
 
+    #if !os(iOS) && !PHONE_REVIEW
     var signingKeyAccount: String {
         get throws {
             guard let enrolledSigningKey else { throw ReviewError.invalidAuthority }
@@ -146,6 +152,7 @@ struct BrokerReview: NativeReviewContent {
         guard result == 1 else { throw ReviewError.invalidRequest }
     }
 
+    #endif
     func decision(shareOutput: Bool, now: Int64) throws -> Data {
         guard now >= createdAt, now < expiresAt else { throw ReviewError.expired }
         return shareOutput ? shared : withheld
@@ -157,6 +164,20 @@ struct BrokerReview: NativeReviewContent {
         case .script(_, let body): return body
         }
     }
+
+    #if os(iOS) || PHONE_REVIEW
+    var destinationID: String { prepared.envelope.machine_id }
+
+    func phoneExecutionContext() throws -> String {
+        let spec = prepared.envelope.spec
+        guard case .argv = spec.command else { throw ReviewError.invalidRequest }
+        var lines = ["Timeout: \(spec.timeout_secs) seconds"]
+        for name in spec.env.keys.sorted() {
+            if let value = spec.env[name] { lines.append("\(name)=\(try Self.json(value))") }
+        }
+        return lines.joined(separator: "\n")
+    }
+    #endif
 
     func reviewText() throws -> String {
         try detailsText(purpose: "RECEIPT ONLY — NO COMMAND RUNS")

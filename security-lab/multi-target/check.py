@@ -114,7 +114,7 @@ with tempfile.TemporaryDirectory(prefix="sr-target-", dir="/tmp") as scratch, Ex
         client.process.stdin.flush()
         tools = client.rpc("tools/list", {})["tools"]
         assert isinstance(tools, list)
-        assert sorted(object_value(tool)["name"] for tool in tools) == ["cancel_execution", "destination_info", "execution_status", "request_execution"]
+        assert sorted(object_value(tool)["name"] for tool in tools) == ["cancel_execution", "destination_info", "execution_status", "request_execution", "wait_execution"]
         info = object_value(client.call("destination_info", {})["structuredContent"])
         assert info["fixture_target"] == alias and info["state"] == "absent"
         listed = client.rpc("resources/list", {})
